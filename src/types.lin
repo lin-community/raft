@@ -1,0 +1,451 @@
+//! Core data types, errors, limits, and deterministic PRNG helpers for `raft`.
+
+/// Consensus role of a `RaftNode`.
+pub enum Role {
+	Follower
+	Candidate
+	Leader
+}
+
+def Role: Eq {
+	@NoGC
+	pub fun Eq(self, other: Role) -> Bool {
+		RoleToU8(self) == RoleToU8(other)
+	}
+}
+
+def Role: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.Follower => "follower"
+			.Candidate => "candidate"
+			.Leader => "leader"
+		}
+	}
+}
+
+@NoGC
+fun RoleToU8(r: Role) -> U8 {
+	match r {
+		.Follower => 0u8
+		.Candidate => 1u8
+		.Leader => 2u8
+	}
+}
+
+/// RPC message type identifiers.
+pub enum MessageType {
+	PreVote
+	PreVoteResp
+	Vote
+	VoteResp
+	Append
+	AppendResp
+	Heartbeat
+	HeartbeatResp
+	Snapshot
+	SnapshotResp
+	ReadIndex
+	ReadIndexResp
+}
+
+def MessageType: Eq {
+	@NoGC
+	pub fun Eq(self, other: MessageType) -> Bool {
+		MsgTypeToU8(self) == MsgTypeToU8(other)
+	}
+}
+
+def MessageType: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.PreVote => "PreVote"
+			.PreVoteResp => "PreVoteResp"
+			.Vote => "Vote"
+			.VoteResp => "VoteResp"
+			.Append => "Append"
+			.AppendResp => "AppendResp"
+			.Heartbeat => "Heartbeat"
+			.HeartbeatResp => "HeartbeatResp"
+			.Snapshot => "Snapshot"
+			.SnapshotResp => "SnapshotResp"
+			.ReadIndex => "ReadIndex"
+			.ReadIndexResp => "ReadIndexResp"
+		}
+	}
+}
+
+@NoGC
+pub fun MsgTypeToU8(t: MessageType) -> U8 {
+	match t {
+		.PreVote => 0u8
+		.PreVoteResp => 1u8
+		.Vote => 2u8
+		.VoteResp => 3u8
+		.Append => 4u8
+		.AppendResp => 5u8
+		.Heartbeat => 6u8
+		.HeartbeatResp => 7u8
+		.Snapshot => 8u8
+		.SnapshotResp => 9u8
+		.ReadIndex => 10u8
+		.ReadIndexResp => 11u8
+	}
+}
+
+pub fun MsgTypeFromU8(b: U8) -> MessageType ! RaftError {
+	match b as I64 {
+		0 => .Ok(.PreVote)
+		1 => .Ok(.PreVoteResp)
+		2 => .Ok(.Vote)
+		3 => .Ok(.VoteResp)
+		4 => .Ok(.Append)
+		5 => .Ok(.AppendResp)
+		6 => .Ok(.Heartbeat)
+		7 => .Ok(.HeartbeatResp)
+		8 => .Ok(.Snapshot)
+		9 => .Ok(.SnapshotResp)
+		10 => .Ok(.ReadIndex)
+		11 => .Ok(.ReadIndexResp)
+		_ => .Err(RaftError.New(.InvalidCodec, "raft: unknown message type byte"))
+	}
+}
+
+/// Type of a replicated log entry.
+pub enum EntryType {
+	Normal
+	ConfChangeAdd
+	ConfChangeRemove
+}
+
+def EntryType: Eq {
+	@NoGC
+	pub fun Eq(self, other: EntryType) -> Bool {
+		EntryTypeToU8(self) == EntryTypeToU8(other)
+	}
+}
+
+@NoGC
+pub fun EntryTypeToU8(t: EntryType) -> U8 {
+	match t {
+		.Normal => 0u8
+		.ConfChangeAdd => 1u8
+		.ConfChangeRemove => 2u8
+	}
+}
+
+pub fun EntryTypeFromU8(b: U8) -> EntryType ! RaftError {
+	match b as I64 {
+		0 => .Ok(.Normal)
+		1 => .Ok(.ConfChangeAdd)
+		2 => .Ok(.ConfChangeRemove)
+		_ => .Err(RaftError.New(.InvalidCodec, "raft: unknown entry type byte"))
+	}
+}
+
+/// Error categories returned by `raft`.
+pub enum RaftErrorKind {
+	InvalidConfig
+	InvalidMessage
+	InvalidCodec
+	Compacted
+	Unavailable
+	LimitExceeded
+	NotLeader
+}
+
+def RaftErrorKind: Eq {
+	@NoGC
+	pub fun Eq(self, other: RaftErrorKind) -> Bool {
+		ErrKindCode(self) == ErrKindCode(other)
+	}
+}
+
+@NoGC
+fun ErrKindCode(k: RaftErrorKind) -> U8 {
+	match k {
+		.InvalidConfig => 0u8
+		.InvalidMessage => 1u8
+		.InvalidCodec => 2u8
+		.Compacted => 3u8
+		.Unavailable => 4u8
+		.LimitExceeded => 5u8
+		.NotLeader => 6u8
+	}
+}
+
+def RaftErrorKind: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidConfig => "invalid config"
+			.InvalidMessage => "invalid message"
+			.InvalidCodec => "invalid codec"
+			.Compacted => "compacted"
+			.Unavailable => "unavailable"
+			.LimitExceeded => "limit exceeded"
+			.NotLeader => "not leader"
+		}
+	}
+}
+
+/// Structured error value returned by `raft` operations.
+pub struct RaftError {
+	pub kind: RaftErrorKind
+	pub message: String
+}
+
+def RaftError: ToString {
+	pub fun ToString(self) -> String {
+		self.kind.ToString() + ": " + self.message
+	}
+}
+
+def RaftError {
+	pub fun New(kind: RaftErrorKind, message: String) -> RaftError {
+		RaftError{ kind: kind; message: message }
+	}
+}
+
+/// Anti-DoS bounds enforced across configuration, state machine, and binary RPC codec.
+pub struct RaftLimits {
+	pub maxEntriesPerMsg: I64 = 1024
+	pub maxEntryBytes: I64 = 4194304
+	pub maxSnapshotBytes: I64 = 67108864
+	pub maxLogEntries: I64 = 1000000
+	pub maxClusterSize: I64 = 256
+	pub maxFrameBytes: I64 = 67108864
+	pub maxReadContextBytes: I64 = 1024
+}
+
+def RaftLimits {
+	pub fun Default() -> RaftLimits {
+		RaftLimits{}
+	}
+
+	pub fun Validate(self) -> Unit ! RaftError {
+		if self.maxEntriesPerMsg <= 0 || self.maxEntryBytes <= 0 ||
+				self.maxSnapshotBytes <= 0 || self.maxLogEntries <= 0 || self.maxClusterSize <= 0 ||
+				self.maxFrameBytes <= 0 || self.maxReadContextBytes <= 0 {
+			return .Err(RaftError.New(.InvalidConfig, "all RaftLimits fields must be positive"))
+		}
+		.Ok(.())
+	}
+}
+
+/// A single replicated Raft log entry.
+pub struct LogEntry {
+	pub term: U64 = 0u64
+	pub index: U64 = 0u64
+	pub entryType: EntryType = .Normal
+	pub data: List[U8] = []
+}
+
+/// Metadata identifying the compacted prefix of a Raft log.
+pub struct SnapshotMeta {
+	pub index: U64 = 0u64
+	pub term: U64 = 0u64
+	pub voters: List[U64] = []
+}
+
+/// Complete snapshot payload and metadata.
+pub struct Snapshot {
+	pub meta: SnapshotMeta = SnapshotMeta{}
+	pub data: List[U8] = []
+}
+
+/// Durable consensus state that must be persisted before sending outbound messages.
+pub struct HardState {
+	pub term: U64 = 0u64
+	pub vote: U64 = 0u64
+	pub commit: U64 = 0u64
+}
+
+def HardState: Eq {
+	@NoGC
+	pub fun Eq(self, other: HardState) -> Bool {
+		self.term == other.term && self.vote == other.vote && self.commit == other.commit
+	}
+}
+
+/// A Raft RPC message exchanged between peers in the Sans-IO protocol.
+pub struct Message {
+	pub msgType: MessageType = .Heartbeat
+	pub from: U64 = 0u64
+	pub to: U64 = 0u64
+	pub term: U64 = 0u64
+	pub logTerm: U64 = 0u64
+	pub index: U64 = 0u64
+	pub entries: List[LogEntry] = []
+	pub commit: U64 = 0u64
+	pub reject: Bool = false
+	pub conflictTerm: U64 = 0u64
+	pub conflictIndex: U64 = 0u64
+	pub snapshot: ?Snapshot = .None
+	pub context: List[U8] = []
+}
+
+/// Confirmed linearizable read barrier returned in `Ready.readStates`.
+pub struct ReadState {
+	pub index: U64 = 0u64
+	pub requestCtx: List[U8] = []
+}
+
+/// Batch of state transitions and outbound messages emitted by `RaftNode.Ready()`.
+pub struct Ready {
+	pub hardState: HardState = HardState{}
+	pub hasHardState: Bool = false
+	pub entries: List[LogEntry] = []
+	pub committedEntries: List[LogEntry] = []
+	pub snapshot: ?Snapshot = .None
+	pub messages: List[Message] = []
+	pub readStates: List[ReadState] = []
+}
+
+/// Configuration for initializing a `RaftNode`.
+pub struct RaftConfig {
+	pub id: U64 = 0u64
+	pub peers: List[U64] = []
+	pub electionTick: I64 = 10
+	pub heartbeatTick: I64 = 2
+	pub preVote: Bool = true
+	pub maxEntriesPerAppend: I64 = 64
+	pub rngSeed: U64 = 0x9e3779b97f4a7c15u64
+	pub limits: RaftLimits = RaftLimits{}
+}
+
+def RaftConfig {
+	pub fun Validate(self) -> Unit ! RaftError {
+		try self.limits.Validate()
+		if self.id == 0u64 {
+			return .Err(RaftError.New(.InvalidConfig, "node id must be non-zero"))
+		}
+		if self.heartbeatTick <= 0 {
+			return .Err(RaftError.New(.InvalidConfig, "heartbeatTick must be positive"))
+		}
+		if self.electionTick <= self.heartbeatTick {
+			return .Err(RaftError.New(.InvalidConfig, "electionTick must exceed heartbeatTick"))
+		}
+		if self.maxEntriesPerAppend <= 0 || self.maxEntriesPerAppend > self.limits.maxEntriesPerMsg {
+			return .Err(RaftError.New(.InvalidConfig, "maxEntriesPerAppend out of valid range"))
+		}
+		if self.peers.Len() == 0 {
+			return .Err(RaftError.New(.InvalidConfig, "peers list must contain at least this node"))
+		}
+		if self.peers.Len() > self.limits.maxClusterSize {
+			return .Err(RaftError.New(.InvalidConfig, "peers list exceeds maxClusterSize"))
+		}
+		var sawSelf = false
+		var i: I64 = 0
+		for i < self.peers.Len() {
+			let p = self.peers[i]
+			if p == 0u64 {
+				return .Err(RaftError.New(.InvalidConfig, "peer id must be non-zero"))
+			}
+			var j = i + 1
+			for j < self.peers.Len() {
+				if self.peers[j] == p {
+					return .Err(RaftError.New(.InvalidConfig, "duplicate peer id in config"))
+				}
+				j += 1
+			}
+			if p == self.id {
+				sawSelf = true
+			}
+			i += 1
+		}
+		if !sawSelf {
+			return .Err(RaftError.New(.InvalidConfig, "peers list must include self node id"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Deterministic SplitMix64 PRNG step (`@NoGC`).
+@NoGC
+pub fun SplitMix64Next(var state: U64) -> U64 {
+	state += 0x9e3779b97f4a7c15u64
+	var z = state
+	z = (z ^ (z >> 30u64)) * 0xbf58476d1ce4e5b9u64
+	z = (z ^ (z >> 27u64)) * 0x94d049bb133111ebu64
+	z ^ (z >> 31u64)
+}
+
+/// Computes a randomized election timeout in `[electionTick, 2 * electionTick)`.
+@NoGC
+pub fun NextElectionTimeout(var rngState: U64, electionTick: I64) -> I64 {
+	let r = SplitMix64Next(var rngState)
+	let span = if electionTick > 0 { electionTick } else { 1 }
+	span + (r % span as U64) as I64
+}
+
+/// Returns the majority quorum size for `voterCount` voters (`voterCount / 2 + 1`).
+@NoGC
+pub fun CalcQuorum(voterCount: I64) -> I64 {
+	voterCount / 2 + 1
+}
+
+/// Encodes a single `U64` node ID as 8 little-endian bytes for `ConfChangeAdd`/`ConfChangeRemove`.
+pub fun EncodeNodeIdPayload(nodeId: U64) -> List[U8] {
+	let out = List[U8].WithCapacity(8)
+	out.Push((nodeId & 0xFFu64) as U8)
+	out.Push(((nodeId >> 8u64) & 0xFFu64) as U8)
+	out.Push(((nodeId >> 16u64) & 0xFFu64) as U8)
+	out.Push(((nodeId >> 24u64) & 0xFFu64) as U8)
+	out.Push(((nodeId >> 32u64) & 0xFFu64) as U8)
+	out.Push(((nodeId >> 40u64) & 0xFFu64) as U8)
+	out.Push(((nodeId >> 48u64) & 0xFFu64) as U8)
+	out.Push(((nodeId >> 56u64) & 0xFFu64) as U8)
+	out
+}
+
+/// Decodes a single `U64` node ID from an 8-byte little-endian payload.
+pub fun DecodeNodeIdPayload(data: Slice[U8]) -> U64 ! RaftError {
+	if data.Len() != 8 {
+		return .Err(RaftError.New(.InvalidMessage, "ConfChange payload must be exactly 8 bytes"))
+	}
+	let v = (data[0] as U64) | ((data[1] as U64) << 8u64) | ((data[2] as U64) << 16u64) |
+		((data[3] as U64) << 24u64) | ((data[4] as U64) << 32u64) | ((data[5] as U64) << 40u64) |
+		((data[6] as U64) << 48u64) | ((data[7] as U64) << 56u64)
+	if v == 0u64 {
+		return .Err(RaftError.New(.InvalidMessage, "ConfChange node id must be non-zero"))
+	}
+	.Ok(v)
+}
+
+fun CloneU8List(src: List[U8]) -> List[U8] {
+	let n = src.Len()
+	let out = List[U8].WithCapacity(n)
+	if n > 0 {
+		out.AppendSlice(src.AsSlice())
+	}
+	out
+}
+
+fun CloneU64List(src: List[U64]) -> List[U64] {
+	let n = src.Len()
+	let out = List[U64].WithCapacity(n)
+	if n > 0 {
+		out.AppendSlice(src.AsSlice())
+	}
+	out
+}
+
+fun CloneEntry(e: LogEntry) -> LogEntry {
+	LogEntry{
+		term: e.term
+		index: e.index
+		entryType: e.entryType
+		data: CloneU8List(e.data)
+	}
+}
+
+fun CloneSnapshot(s: Snapshot) -> Snapshot {
+	Snapshot{
+		meta: SnapshotMeta{
+			index: s.meta.index
+			term: s.meta.term
+			voters: CloneU64List(s.meta.voters)
+		}
+		data: CloneU8List(s.data)
+	}
+}

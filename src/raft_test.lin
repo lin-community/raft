@@ -1,0 +1,665 @@
+//! Deterministic discrete-event network simulator tests and RPC codec adversarial tests for `raft`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+struct SimNode {
+	node: RaftNode
+	alive: Bool
+	persistedHs: HardState
+	persistedSnap: ?Snapshot
+	appliedLog: List[LogEntry]
+	readStates: List[ReadState]
+}
+
+struct SimCluster {
+	nodes: List[SimNode]
+	netQueue: List[Message]
+	groupOf: List[I64]
+	dropPct: I64
+	duplicatePct: I64
+	reorder: Bool
+	rng: U64
+}
+
+fun MakePeers(n: I64) -> List[U64] {
+	let out = List[U64].WithCapacity(n)
+	var i: I64 = 1
+	for i <= n {
+		out.Push(i as U64)
+		i += 1
+	}
+	out
+}
+
+fun MakeBytes(s: String) -> List[U8] {
+	let out = List[U8].WithCapacity(s.Len())
+	out.AppendSlice(s.Bytes())
+	out
+}
+
+fun BytesEqual(a: List[U8], b: List[U8]) -> Bool {
+	if a.Len() != b.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < a.Len() {
+		if a[i] != b[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun NewSimCluster(n: I64, preVote: Bool, seed: U64) -> SimCluster {
+	let peers = MakePeers(n)
+	let nodes = List[SimNode].WithCapacity(n)
+	let groups = List[I64].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		let cfg = RaftConfig{
+			id: (i + 1) as U64
+			peers: CloneU64List(peers)
+			electionTick: 10
+			heartbeatTick: 2
+			preVote: preVote
+			maxEntriesPerAppend: 32
+			rngSeed: seed + i as U64 * 131u64
+		}
+		let node = match RaftNode.New(cfg) {
+			.Ok(nd) => nd
+			.Err(e) => panic ("NewSimCluster failed: " + e.ToString())
+		}
+		nodes.Push(SimNode{
+			node: node
+			alive: true
+			persistedHs: HardState{}
+			persistedSnap: .None
+			appliedLog: []
+			readStates: []
+		})
+		groups.Push(0)
+		i += 1
+	}
+	SimCluster{
+		nodes: nodes
+		netQueue: []
+		groupOf: groups
+		dropPct: 0
+		duplicatePct: 0
+		reorder: false
+		rng: seed ^ 0xDEADBEEFu64
+	}
+}
+
+def SimCluster {
+	fun FindIdx(self, nodeId: U64) -> I64 {
+		var i: I64 = 0
+		for i < self.nodes.Len() {
+			if self.nodes[i].node.Id() == nodeId {
+				return i
+			}
+			i += 1
+		}
+		-1
+	}
+
+	fun DrainReady(var self, idx: I64) {
+		if !self.nodes[idx].alive {
+			return
+		}
+		for self.nodes[idx].node.HasReady() {
+			let rd = self.nodes[idx].node.Ready()
+			if rd.hasHardState {
+				self.nodes[idx].persistedHs = rd.hardState
+			}
+			if let .Some(snap) = rd.snapshot {
+				self.nodes[idx].persistedSnap = .Some(CloneSnapshot(snap))
+				self.nodes[idx].appliedLog.Clear()
+			}
+			var ei: I64 = 0
+			for ei < rd.committedEntries.Len() {
+				let e = rd.committedEntries[ei]
+				// Append idempotently if strictly newer than last recorded entry.
+				let al = self.nodes[idx].appliedLog
+				if al.Len() == 0 || e.index > al[al.Len() - 1].index {
+					al.Push(CloneEntry(e))
+				}
+				ei += 1
+			}
+			var mi: I64 = 0
+			for mi < rd.messages.Len() {
+				let m = rd.messages[mi]
+				self.netQueue.Push(m)
+				if self.duplicatePct > 0 {
+					let r = (SplitMix64Next(var self.rng) % 100u64) as I64
+					if r < self.duplicatePct {
+						self.netQueue.Push(m)
+					}
+				}
+				mi += 1
+			}
+			var rsi: I64 = 0
+			for rsi < rd.readStates.Len() {
+				self.nodes[idx].readStates.Push(rd.readStates[rsi])
+				rsi += 1
+			}
+			self.nodes[idx].node.Advance(rd)
+		}
+	}
+
+	fun StepNetwork(var self, maxMsgs: I64) {
+		var delivered: I64 = 0
+		for self.netQueue.Len() > 0 && delivered < maxMsgs {
+			var pickIdx: I64 = 0
+			if self.reorder && self.netQueue.Len() > 1 {
+				pickIdx = (SplitMix64Next(var self.rng) % self.netQueue.Len() as U64) as I64
+			}
+			let msg = self.netQueue[pickIdx]
+			// Remove pickIdx
+			let last = self.netQueue.Len() - 1
+			if pickIdx != last {
+				self.netQueue[pickIdx] = self.netQueue[last]
+			}
+			_ = self.netQueue.Pop()
+			delivered += 1
+
+			let fromIdx = self.FindIdx(msg.from)
+			let toIdx = self.FindIdx(msg.to)
+			if fromIdx < 0 || toIdx < 0 {
+				continue
+			}
+			if !self.nodes[toIdx].alive {
+				continue
+			}
+			if self.groupOf[fromIdx] != self.groupOf[toIdx] {
+				continue
+			}
+			if self.dropPct > 0 {
+				let r = (SplitMix64Next(var self.rng) % 100u64) as I64
+				if r < self.dropPct {
+					continue
+				}
+			}
+			match self.nodes[toIdx].node.Step(msg) {
+				.Ok(_) => {}
+				.Err(_) => {}
+			}
+			self.DrainReady(toIdx)
+		}
+	}
+
+	fun TickAll(var self, ticks: I64) {
+		var t: I64 = 0
+		for t < ticks {
+			var i: I64 = 0
+			for i < self.nodes.Len() {
+				if self.nodes[i].alive {
+					self.nodes[i].node.Tick()
+					self.DrainReady(i)
+				}
+				i += 1
+			}
+			self.StepNetwork(256)
+			t += 1
+		}
+	}
+
+	fun FindLeader(self) -> I64 {
+		var bestIdx: I64 = -1
+		var bestTerm: U64 = 0u64
+		var i: I64 = 0
+		for i < self.nodes.Len() {
+			if self.nodes[i].alive && self.nodes[i].node.Role() == .Leader {
+				if self.nodes[i].node.Term() >= bestTerm {
+					bestTerm = self.nodes[i].node.Term()
+					bestIdx = i
+				}
+			}
+			i += 1
+		}
+		bestIdx
+	}
+
+	fun AssertSafetyInvariants(self, t: ^testing.Test) {
+		// 1. Election Safety: at most one leader per term across all alive nodes.
+		var i: I64 = 0
+		for i < self.nodes.Len() {
+			if self.nodes[i].alive && self.nodes[i].node.Role() == .Leader {
+				var j = i + 1
+				for j < self.nodes.Len() {
+					if self.nodes[j].alive && self.nodes[j].node.Role() == .Leader {
+						t.Assert(
+							self.nodes[i].node.Term() != self.nodes[j].node.Term(),
+							"Election Safety violated: two leaders in same term",
+						)
+					}
+					j += 1
+				}
+			}
+			i += 1
+		}
+
+		// 2. Log Matching & 3. Committed Entry Agreement across all alive nodes.
+		i = 0
+		for i < self.nodes.Len() {
+			if !self.nodes[i].alive {
+				i += 1
+				continue
+			}
+			var j = i + 1
+			for j < self.nodes.Len() {
+				if !self.nodes[j].alive {
+					j += 1
+					continue
+				}
+				let a = self.nodes[i].appliedLog
+				let b = self.nodes[j].appliedLog
+				var ai: I64 = 0
+				for ai < a.Len() {
+					let ea = a[ai]
+					var bi: I64 = 0
+					for bi < b.Len() {
+						let eb = b[bi]
+						if ea.index == eb.index {
+							t.Equal(ea.term, eb.term, "committed entry term mismatch")
+							t.Assert(BytesEqual(ea.data, eb.data), "committed entry data mismatch")
+						}
+						bi += 1
+					}
+					ai += 1
+				}
+				j += 1
+			}
+			i += 1
+		}
+	}
+}
+
+@Test
+fun TestConfigValidationAndLimits(t: ^testing.Test) {
+	_ = t.AssertErr(RaftConfig{}.Validate())
+	_ = t.AssertErr(RaftConfig{ id: 1u64; peers: [2u64] }.Validate())
+	_ = t.AssertErr(RaftConfig{ id: 1u64; peers: [1u64, 1u64] }.Validate())
+	_ = t.AssertErr(RaftConfig{
+		id: 1u64
+		peers: [1u64]
+		electionTick: 2
+		heartbeatTick: 2
+	}.Validate())
+	t.AssertOk(RaftConfig{ id: 1u64; peers: [1u64, 2u64, 3u64] }.Validate())
+}
+
+@Test
+fun TestThreeNodeElectionPreVoteAndReplication(t: ^testing.Test) {
+	var c = NewSimCluster(3, true, 1001u64)
+	c.TickAll(40)
+	let li = c.FindLeader()
+	t.Assert(li >= 0, "expected a leader to be elected")
+	c.AssertSafetyInvariants(t)
+
+	var k: I64 = 0
+	for k < 10 {
+		let idx = t.AssertOk(c.nodes[li].node.Propose(MakeBytes("val-" + k.ToString())))
+		t.Assert(idx > 0u64)
+		c.DrainReady(li)
+		c.StepNetwork(64)
+		k += 1
+	}
+	c.TickAll(6)
+	c.AssertSafetyInvariants(t)
+
+	var i: I64 = 0
+	for i < 3 {
+		t.Assert(c.nodes[i].node.CommitIndex() >= 11u64, "all nodes should commit noop + 10 entries")
+		i += 1
+	}
+}
+
+@Test
+fun TestFiveNodeLeaderCrashRecoveryAndSafety(t: ^testing.Test) {
+	var c = NewSimCluster(5, true, 2002u64)
+	c.TickAll(50)
+	let oldLeader = c.FindLeader()
+	t.Assert(oldLeader >= 0)
+
+	_ = t.AssertOk(c.nodes[oldLeader].node.Propose(MakeBytes("before-crash")))
+	c.TickAll(8)
+	c.AssertSafetyInvariants(t)
+
+	// Crash the old leader.
+	c.nodes[oldLeader].alive = false
+	c.TickAll(50)
+	let newLeader = c.FindLeader()
+	t.Assert(newLeader >= 0 && newLeader != oldLeader, "remaining 4 nodes must elect a new leader")
+
+	_ = t.AssertOk(c.nodes[newLeader].node.Propose(MakeBytes("after-crash")))
+	c.TickAll(10)
+	c.AssertSafetyInvariants(t)
+
+	// Reboot the crashed node and confirm it rejoins safely as follower.
+	c.nodes[oldLeader].alive = true
+	c.TickAll(20)
+	c.AssertSafetyInvariants(t)
+	t.Assert(c.nodes[oldLeader].node.CommitIndex() >= c.nodes[newLeader].node.CommitIndex() - 1u64)
+}
+
+@Test
+fun TestNetworkPartitionSplitBrainAndHeal(t: ^testing.Test) {
+	var c = NewSimCluster(5, true, 3003u64)
+	c.TickAll(45)
+	let l1 = c.FindLeader()
+	t.Assert(l1 >= 0)
+	_ = t.AssertOk(c.nodes[l1].node.Propose(MakeBytes("p0")))
+	c.TickAll(8)
+
+	// Isolate old leader + 1 follower (minority group 1) from remaining 3 (majority group 0).
+	let minorityPeer = if l1 == 0 { 1 } else { 0 }
+	c.groupOf[l1] = 1
+	c.groupOf[minorityPeer] = 1
+
+	// Try proposing to minority leader — must NOT commit.
+	let minorityIdx = t.AssertOk(c.nodes[l1].node.Propose(MakeBytes("stale-minority")))
+	c.TickAll(55)
+	t.Assert(c.nodes[l1].node.CommitIndex() < minorityIdx, "minority leader must not commit")
+
+	// Majority must elect a new leader and commit.
+	var majLeader: I64 = -1
+	var i: I64 = 0
+	for i < 5 {
+		if c.groupOf[i] == 0 && c.nodes[i].node.Role() == .Leader {
+			majLeader = i
+		}
+		i += 1
+	}
+	t.Assert(majLeader >= 0, "majority partition must elect a leader")
+	let majIdx = t.AssertOk(c.nodes[majLeader].node.Propose(MakeBytes("majority-wins")))
+	c.TickAll(10)
+	t.Assert(c.nodes[majLeader].node.CommitIndex() >= majIdx)
+
+	// Heal partition — minority leader must step down and roll back uncommitted entry.
+	i = 0
+	for i < 5 {
+		c.groupOf[i] = 0
+		i += 1
+	}
+	c.TickAll(20)
+	c.AssertSafetyInvariants(t)
+	t.Equal(c.nodes[l1].node.CommitIndex(), c.nodes[majLeader].node.CommitIndex())
+}
+
+@Test
+fun TestPacketDropReorderDuplicateChaos(t: ^testing.Test) {
+	var c = NewSimCluster(5, true, 4004u64)
+	c.dropPct = 15
+	c.duplicatePct = 20
+	c.reorder = true
+	c.TickAll(80)
+	c.AssertSafetyInvariants(t)
+
+	let li = c.FindLeader()
+	t.Assert(li >= 0, "cluster should elect leader despite drop/reorder/dup")
+	var k: I64 = 0
+	for k < 8 {
+		match c.nodes[li].node.Propose(MakeBytes("chaos-" + k.ToString())) {
+			.Ok(_) => c.DrainReady(li)
+			.Err(_) => {}
+		}
+		c.TickAll(6)
+		k += 1
+	}
+	c.dropPct = 0
+	c.duplicatePct = 0
+	c.reorder = false
+	c.TickAll(30)
+	c.AssertSafetyInvariants(t)
+}
+
+@Test
+fun TestLogCompactionAndInstallSnapshotCatchup(t: ^testing.Test) {
+	var c = NewSimCluster(3, true, 5005u64)
+	c.TickAll(40)
+	let li = c.FindLeader()
+	t.Assert(li >= 0)
+
+	// Disconnect follower 2 completely.
+	let lagging = if li == 2 { 1 } else { 2 }
+	c.groupOf[lagging] = 1
+
+	var k: I64 = 0
+	for k < 15 {
+		_ = t.AssertOk(c.nodes[li].node.Propose(MakeBytes("snap-" + k.ToString())))
+		c.TickAll(4)
+		k += 1
+	}
+	let compactIdx = c.nodes[li].node.AppliedIndex()
+	t.Assert(compactIdx >= 10u64)
+	t.AssertOk(c.nodes[li].node.Compact(compactIdx, MakeBytes("state-at-" + compactIdx.ToString())))
+
+	// Propose one more entry after compaction.
+	let finalIdx = t.AssertOk(c.nodes[li].node.Propose(MakeBytes("post-snap")))
+	c.TickAll(6)
+
+	// Reconnect lagging follower — leader must send InstallSnapshot and catch it up.
+	c.groupOf[lagging] = 0
+	c.TickAll(20)
+	t.Assert(c.nodes[lagging].node.CommitIndex() >= finalIdx, "lagging follower must catch up via InstallSnapshot")
+	t.Equal(c.nodes[lagging].node.log.snapshotMeta.index, compactIdx)
+	t.Assert(BytesEqual(c.nodes[lagging].node.log.snapshotData, MakeBytes("state-at-" + compactIdx.ToString())))
+}
+
+@Test
+fun TestSingleServerMembershipChangesAddRemove(t: ^testing.Test) {
+	var c = NewSimCluster(3, true, 6006u64)
+	c.TickAll(40)
+	let li = c.FindLeader()
+	t.Assert(li >= 0)
+
+	// Add node 4 to the simulator and propose ConfChangeAdd(4).
+	let cfg4 = RaftConfig{
+		id: 4u64
+		peers: [1u64, 2u64, 3u64, 4u64]
+		electionTick: 10
+		heartbeatTick: 2
+		preVote: true
+		rngSeed: 6666u64
+	}
+	let n4 = t.AssertOk(RaftNode.New(cfg4))
+	c.nodes.Push(SimNode{
+		node: n4
+		alive: true
+		persistedHs: HardState{}
+		persistedSnap: .None
+		appliedLog: []
+		readStates: []
+	})
+	c.groupOf.Push(0)
+
+	_ = t.AssertOk(c.nodes[li].node.ProposeAddNode(4u64))
+	c.TickAll(15)
+	t.Equal(c.nodes[li].node.Voters().Len(), 4)
+	t.Assert(c.nodes[3].node.CommitIndex() >= c.nodes[li].node.CommitIndex())
+
+	// Remove node 4.
+	_ = t.AssertOk(c.nodes[li].node.ProposeRemoveNode(4u64))
+	c.TickAll(15)
+	t.Equal(c.nodes[li].node.Voters().Len(), 3)
+	c.AssertSafetyInvariants(t)
+}
+
+@Test
+fun TestLinearizableReadIndex(t: ^testing.Test) {
+	var c = NewSimCluster(3, true, 7007u64)
+	c.TickAll(40)
+	let li = c.FindLeader()
+	t.Assert(li >= 0)
+
+	let idx = t.AssertOk(c.nodes[li].node.Propose(MakeBytes("write-1")))
+	c.TickAll(8)
+	t.AssertOk(c.nodes[li].node.RequestReadIndex(MakeBytes("req-ctx-42")))
+	c.DrainReady(li)
+	c.StepNetwork(64)
+	t.Equal(c.nodes[li].readStates.Len(), 1)
+	t.Assert(c.nodes[li].readStates[0].index >= idx)
+	t.Assert(BytesEqual(c.nodes[li].readStates[0].requestCtx, MakeBytes("req-ctx-42")))
+}
+
+@Test
+fun TestFastConflictBacktrackingAndLeaderRemoval(t: ^testing.Test) {
+	// 1. Direct unit test of FindConflictByTerm (Ongaro §5.3)
+	let limits = RaftLimits.Default()
+	var log = RaftLog.New(limits)
+	let entries: List[LogEntry] = [
+		LogEntry{
+			term: 1u64
+			index: 1u64
+			entryType: .Normal
+			data: MakeBytes("a")
+		},
+		LogEntry{
+			term: 2u64
+			index: 2u64
+			entryType: .Normal
+			data: MakeBytes("b")
+		},
+		LogEntry{
+			term: 2u64
+			index: 3u64
+			entryType: .Normal
+			data: MakeBytes("c")
+		},
+		LogEntry{
+			term: 2u64
+			index: 4u64
+			entryType: .Normal
+			data: MakeBytes("d")
+		},
+		LogEntry{
+			term: 4u64
+			index: 5u64
+			entryType: .Normal
+			data: MakeBytes("e")
+		},
+	]
+	_ = t.AssertOk(log.TruncateAndAppend(entries))
+	// Conflict at index 4 (term 2) must report first index of term 2 (index 2).
+	let cb = log.FindConflictByTerm(4u64, 3u64)
+	t.Equal(cb.0, 2u64)
+	t.Equal(cb.1, 2u64)
+	// Conflict past LastIndex (index 10) must report (0, LastIndex + 1 = 6).
+	let cbPast = log.FindConflictByTerm(10u64, 5u64)
+	t.Equal(cbPast.0, 0u64)
+	t.Equal(cbPast.1, 6u64)
+
+	// 2. Removing the active leader must trigger clean step-down and re-election.
+	var c = NewSimCluster(3, true, 8008u64)
+	c.TickAll(40)
+	let oldLeader = c.FindLeader()
+	t.Assert(oldLeader >= 0)
+	let oldLeaderId = c.nodes[oldLeader].node.Id()
+	_ = t.AssertOk(c.nodes[oldLeader].node.ProposeRemoveNode(oldLeaderId))
+	c.TickAll(20)
+	t.Assert(c.nodes[oldLeader].node.Role() != .Leader, "removed leader must step down")
+	t.Assert(!HasU64(c.nodes[oldLeader].node.Voters(), oldLeaderId))
+	c.AssertSafetyInvariants(t)
+}
+
+@Test
+fun TestSingleNodeClusterAndReadIndex(t: ^testing.Test) {
+	let cfg = RaftConfig{
+		id: 1u64
+		peers: [1u64]
+		electionTick: 10
+		heartbeatTick: 2
+		preVote: true
+		rngSeed: 9009u64
+	}
+	var node = t.AssertOk(RaftNode.New(cfg))
+	node.Campaign()
+	t.Equal(node.Role(), .Leader)
+	let idx = t.AssertOk(node.Propose(MakeBytes("solo")))
+	t.Assert(node.CommitIndex() >= idx)
+	t.AssertOk(node.RequestReadIndex(MakeBytes("solo-read")))
+	let rd = node.Ready()
+	node.Advance(rd)
+	t.Equal(rd.readStates.Len(), 1)
+	t.Assert(rd.readStates[0].index >= idx)
+}
+
+@Test
+fun TestCodecRoundTripAndAdversarialBounds(t: ^testing.Test) {
+	// RFC 3720 standard CRC32C check vector: CRC32C("123456789") == 0xE3069283
+	t.Equal(RaftCrc32c(b"123456789"), 0xE3069283u32)
+
+	let limits = RaftLimits.Default()
+	// Boundary payload lengths: 0, 1, 7, 8, 15, 16, 17
+	let lengths: List[I64] = [0, 1, 7, 8, 15, 16, 17]
+	for len in lengths {
+		let pay = List[U8].WithCapacity(len)
+		var i: I64 = 0
+		for i < len {
+			pay.Push((i * 29 + 7 & 0xFF) as U8)
+			i += 1
+		}
+		let msg = Message{
+			msgType: .Append
+			from: 1u64
+			to: 2u64
+			term: 5u64
+			logTerm: 4u64
+			index: 12u64
+			commit: 10u64
+			entries: [
+				LogEntry{
+					term: 5u64
+					index: 13u64
+					entryType: .Normal
+					data: pay
+				},
+			]
+			context: MakeBytes("ctx")
+		}
+		let wire = t.AssertOk(EncodeMessage(msg, limits))
+		let dec = t.AssertOk(DecodeMessage(wire.AsSlice(), limits))
+		t.Equal(dec.msgType, .Append)
+		t.Equal(dec.from, 1u64)
+		t.Equal(dec.to, 2u64)
+		t.Equal(dec.term, 5u64)
+		t.Equal(dec.entries.Len(), 1)
+		t.Assert(BytesEqual(dec.entries[0].data, pay))
+
+		// Flipping any byte must fail CRC32C check.
+		let corrupt = CloneU8List(wire)
+		corrupt[wire.Len() / 2] = corrupt[wire.Len() / 2] ^ 0x01u8
+		_ = t.AssertErr(DecodeMessage(corrupt.AsSlice(), limits))
+	}
+
+	// Snapshot round-trip
+	let snapMsg = Message{
+		msgType: .Snapshot
+		from: 1u64
+		to: 3u64
+		term: 9u64
+		snapshot: .Some(Snapshot{
+			meta: SnapshotMeta{ index: 100u64; term: 8u64; voters: [1u64, 2u64, 3u64] }
+			data: MakeBytes("snapshot-payload-bytes")
+		})
+	}
+	let sw = t.AssertOk(EncodeMessage(snapMsg, limits))
+	let sd = t.AssertOk(DecodeMessage(sw.AsSlice(), limits))
+	let ds = t.AssertSome(sd.snapshot)
+	t.Equal(ds.meta.index, 100u64)
+	t.Equal(ds.meta.voters.Len(), 3)
+	t.Assert(BytesEqual(ds.data, MakeBytes("snapshot-payload-bytes")))
+
+	// Truncated / bad magic / oversized limits rejected.
+	let shortBuf: List[U8] = [b'L', b'R', b'F', b'T']
+	_ = t.AssertErr(DecodeMessage(shortBuf.AsSlice(), limits))
+	let badMagic = CloneU8List(sw)
+	badMagic[0] = b'X'
+	_ = t.AssertErr(DecodeMessage(badMagic.AsSlice(), limits))
+	let tinyLimits = RaftLimits{ maxSnapshotBytes: 4 }
+	_ = t.AssertErr(DecodeMessage(sw.AsSlice(), tinyLimits))
+}

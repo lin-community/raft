@@ -1,0 +1,16 @@
+//! Pure-Lin zero-dependency Sans-IO Raft consensus state machine engine.
+//!
+//! Implements the Ongaro & Ousterhout Raft consensus protocol with PreVote,
+//! randomized election timeouts (injectable deterministic PRNG), fast log conflict
+//! backtracking (`ConflictTerm`/`ConflictIndex`), log compaction and `InstallSnapshot`,
+//! single-server membership changes (`AddNode`/`RemoveNode`), linearizable `ReadIndex`,
+//! and a bounds-checked CRC32C binary RPC wire codec.
+
+/// Package version string.
+pub const VERSION: String = "0.1.0"
+
+/// Returns the `raft` package version string.
+@NoGC
+pub fun Version() -> String {
+	VERSION
+}

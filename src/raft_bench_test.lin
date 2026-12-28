@@ -1,0 +1,167 @@
+//! Benchmarks for `raft`: CRC32C binary RPC codec, log append/match, heartbeat broadcast, and replication.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun MakeBenchBytes(n: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push((i * 31 + 17 & 0xFF) as U8)
+		i += 1
+	}
+	out
+}
+
+@Bench
+fun BenchCodecEncodeDecodeHeartbeat(b: ^testing.Bench) {
+	let limits = RaftLimits.Default()
+	let msg = Message{
+		msgType: .Heartbeat
+		from: 1u64
+		to: 2u64
+		term: 7u64
+		commit: 1024u64
+	}
+	let wire = match EncodeMessage(msg, limits) {
+		.Ok(w) => w
+		.Err(_) => panic "encode failed"
+	}
+	b.SetBytes(wire.Len())
+	b.Iter { =>
+		match EncodeMessage(msg, limits) {
+			.Ok(enc) => match DecodeMessage(enc.AsSlice(), limits) {
+				.Ok(dec) => b.Keep(dec.commit)
+				.Err(_) => panic "decode failed"
+			}
+			.Err(_) => panic "encode failed"
+		}
+	}
+}
+
+@Bench
+fun BenchCodecEncodeDecodeAppend16x256B(b: ^testing.Bench) {
+	let limits = RaftLimits.Default()
+	let entries = List[LogEntry].WithCapacity(16)
+	let pay = MakeBenchBytes(256)
+	var i: I64 = 0
+	for i < 16 {
+		entries.Push(LogEntry{
+			term: 3u64
+			index: (i + 1) as U64
+			entryType: .Normal
+			data: CloneU8List(pay)
+		})
+		i += 1
+	}
+	let msg = Message{
+		msgType: .Append
+		from: 1u64
+		to: 2u64
+		term: 3u64
+		logTerm: 3u64
+		index: 0u64
+		commit: 16u64
+		entries: entries
+	}
+	let wire = match EncodeMessage(msg, limits) {
+		.Ok(w) => w
+		.Err(_) => panic "encode failed"
+	}
+	b.SetBytes(wire.Len())
+	b.Iter { =>
+		match EncodeMessage(msg, limits) {
+			.Ok(enc) => match DecodeMessage(enc.AsSlice(), limits) {
+				.Ok(dec) => b.Keep(dec.entries.Len())
+				.Err(_) => panic "decode failed"
+			}
+			.Err(_) => panic "encode failed"
+		}
+	}
+}
+
+@Bench
+fun BenchLogAppendAndMatch1000(b: ^testing.Bench) {
+	let limits = RaftLimits.Default()
+	let entries = List[LogEntry].WithCapacity(1000)
+	let pay = MakeBenchBytes(32)
+	var i: I64 = 0
+	for i < 1000 {
+		entries.Push(LogEntry{
+			term: 1u64
+			index: (i + 1) as U64
+			entryType: .Normal
+			data: CloneU8List(pay)
+		})
+		i += 1
+	}
+	b.Iter { =>
+		var log = RaftLog.New(limits)
+		_ = log.TruncateAndAppend(entries)
+		var hits: I64 = 0
+		var j: I64 = 1
+		for j <= 1000 {
+			if log.MatchTerm(j as U64, 1u64) {
+				hits += 1
+			}
+			j += 1
+		}
+		b.Keep(hits)
+	}
+}
+
+@Bench
+fun BenchLeaderHeartbeatBroadcast5Nodes(b: ^testing.Bench) {
+	let cfg = RaftConfig{
+		id: 1u64
+		peers: [1u64, 2u64, 3u64, 4u64, 5u64]
+		electionTick: 10
+		heartbeatTick: 2
+		preVote: false
+		rngSeed: 123u64
+	}
+	let node = box (match RaftNode.New(cfg) {
+		.Ok(n) => n
+		.Err(_) => panic "new failed"
+	})
+	node.BecomeLeader()
+	_ = node.Ready()
+	b.Iter { =>
+		node.BroadcastHeartbeat()
+		let rd = node.Ready()
+		b.Keep(rd.messages.Len())
+	}
+}
+
+@Bench
+fun BenchSnapshotCodec64KB(b: ^testing.Bench) {
+	let limits = RaftLimits.Default()
+	let msg = Message{
+		msgType: .Snapshot
+		from: 1u64
+		to: 2u64
+		term: 12u64
+		snapshot: .Some(Snapshot{
+			meta: SnapshotMeta{ index: 50000u64; term: 12u64; voters: [1u64, 2u64, 3u64] }
+			data: MakeBenchBytes(65536)
+		})
+	}
+	let wire = match EncodeMessage(msg, limits) {
+		.Ok(w) => w
+		.Err(_) => panic "encode failed"
+	}
+	b.SetBytes(wire.Len())
+	b.Iter { =>
+		match EncodeMessage(msg, limits) {
+			.Ok(enc) => match DecodeMessage(enc.AsSlice(), limits) {
+				.Ok(dec) => match dec.snapshot {
+					.Some(s) => b.Keep(s.data.Len())
+					.None => b.Keep(0)
+				}
+				.Err(_) => panic "decode failed"
+			}
+			.Err(_) => panic "encode failed"
+		}
+	}
+}

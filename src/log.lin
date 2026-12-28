@@ -1,0 +1,422 @@
+//! In-memory Raft log with compacted snapshot prefix, fast conflict backtracking,
+//! and commit/stable/applied cursors.
+
+/// In-memory contiguous Raft log anchored after `snapshotMeta.index`.
+pub struct RaftLog {
+	pub snapshotMeta: SnapshotMeta
+	pub snapshotData: List[U8]
+	pub entries: List[LogEntry]
+	pub committed: U64
+	pub applied: U64
+	pub stableIndex: U64
+	pub limits: RaftLimits
+}
+
+def RaftLog {
+	/// Creates an empty `RaftLog` starting at index 1.
+	pub fun New(limits: RaftLimits) -> RaftLog {
+		RaftLog{
+			snapshotMeta: SnapshotMeta{}
+			snapshotData: []
+			entries: []
+			committed: 0u64
+			applied: 0u64
+			stableIndex: 0u64
+			limits: limits
+		}
+	}
+
+	/// Returns the index of the first entry available in memory (or `snapshotMeta.index + 1`).
+	@NoGC
+	pub fun FirstIndex(self) -> U64 {
+		self.snapshotMeta.index + 1u64
+	}
+
+	/// Returns the index of the last entry in the log (or `snapshotMeta.index` if empty).
+	@NoGC
+	pub fun LastIndex(self) -> U64 {
+		self.snapshotMeta.index + self.entries.Len() as U64
+	}
+
+	/// Returns the term of `index`, `.Ok(.None)` if past `LastIndex`, or `.Err(.Compacted)` if truncated.
+	pub fun Term(self, index: U64) -> ?U64 ! RaftError {
+		if index == 0u64 {
+			return .Ok(.Some(0u64))
+		}
+		let snapIdx = self.snapshotMeta.index
+		if index < snapIdx {
+			return .Err(RaftError.New(.Compacted, "log entry compacted"))
+		}
+		if index == snapIdx {
+			return .Ok(.Some(self.snapshotMeta.term))
+		}
+		let off = (index - snapIdx - 1u64) as I64
+		if off < 0 || off >= self.entries.Len() {
+			return .Ok(.None)
+		}
+		.Ok(.Some(self.entries[off].term))
+	}
+
+	/// Returns the term of `LastIndex()`.
+	pub fun LastTerm(self) -> U64 {
+		if self.entries.Len() == 0 {
+			return self.snapshotMeta.term
+		}
+		self.entries[self.entries.Len() - 1].term
+	}
+
+	/// Returns `true` iff `index` exists in the log (or matches the snapshot anchor) with `term`.
+	pub fun MatchTerm(self, index: U64, term: U64) -> Bool {
+		match self.Term(index) {
+			.Ok(opt) => match opt {
+				.Some(t) => t == term
+				.None => false
+			}
+			.Err(_) => false
+		}
+	}
+
+	/// Raft §5.4.1 log freshness check: returns `true` if `(lastIdx, lastTerm)` is at least as up-to-date.
+	pub fun IsUpToDate(self, lastIdx: U64, lastTerm: U64) -> Bool {
+		let myTerm = self.LastTerm()
+		if lastTerm != myTerm {
+			return lastTerm > myTerm
+		}
+		lastIdx >= self.LastIndex()
+	}
+
+	/// Appends contiguous entries starting at `LastIndex() + 1`, returning the new `LastIndex()`.
+	pub fun Append(var self, newEntries: List[LogEntry]) -> U64 ! RaftError {
+		let n = newEntries.Len()
+		if n == 0 {
+			return .Ok(self.LastIndex())
+		}
+		if n > self.limits.maxLogEntries - self.entries.Len() {
+			return .Err(RaftError.New(.LimitExceeded, "raft log exceeds maxLogEntries"))
+		}
+		self.entries.Reserve(n)
+		var i: I64 = 0
+		for i < n {
+			self.entries.Push(CloneEntry(newEntries[i]))
+			i += 1
+		}
+		.Ok(self.LastIndex())
+	}
+
+	/// Safe append for empty or non-empty logs starting at `entries[0].index`.
+	/// Truncates any conflicting suffix strictly starting at `entries[0].index`.
+	pub fun TruncateAndAppend(var self, newEntries: List[LogEntry]) -> U64 ! RaftError {
+		let n = newEntries.Len()
+		if n == 0 {
+			return .Ok(self.LastIndex())
+		}
+		let after = newEntries[0].index
+		let snapIdx = self.snapshotMeta.index
+		if after <= snapIdx {
+			return .Err(RaftError.New(.Compacted, "cannot append entry at or below snapshot index"))
+		}
+		let lastIdx = self.LastIndex()
+		if after == lastIdx + 1u64 {
+			if n > self.limits.maxLogEntries - self.entries.Len() {
+				return .Err(RaftError.New(.LimitExceeded, "raft log exceeds maxLogEntries"))
+			}
+			self.entries.Reserve(n)
+			var i: I64 = 0
+			for i < n {
+				self.entries.Push(CloneEntry(newEntries[i]))
+				i += 1
+			}
+			return .Ok(self.LastIndex())
+		}
+		if after > lastIdx + 1u64 {
+			return .Err(RaftError.New(.InvalidMessage, "non-contiguous log append gap"))
+		}
+		// Truncate existing entries at or after `after`
+		let keep = (after - snapIdx - 1u64) as I64
+		if n > self.limits.maxLogEntries - keep {
+			return .Err(RaftError.New(.LimitExceeded, "raft log exceeds maxLogEntries"))
+		}
+		let next = List[LogEntry].WithCapacity(keep + n)
+		var i: I64 = 0
+		for i < keep {
+			next.Push(self.entries[i])
+			i += 1
+		}
+		i = 0
+		for i < n {
+			next.Push(CloneEntry(newEntries[i]))
+			i += 1
+		}
+		self.entries = next
+		if self.stableIndex >= after {
+			self.stableIndex = after - 1u64
+		}
+		.Ok(self.LastIndex())
+	}
+
+	/// Returns the index of the first entry in `incoming` whose term differs from the local log
+	/// (or `0` if every incoming entry already matches).
+	pub fun FindConflict(self, incoming: List[LogEntry]) -> U64 {
+		var i: I64 = 0
+		for i < incoming.Len() {
+			let e = incoming[i]
+			if !self.MatchTerm(e.index, e.term) {
+				return e.index
+			}
+			i += 1
+		}
+		0u64
+	}
+
+	/// Fast conflict backtracking (Ongaro §5.3): given a mismatched `(index, term)`,
+	/// finds `(conflictTerm, conflictIndex)` to jump back an entire term at once.
+	pub fun FindConflictByTerm(self, index: U64, term: U64) -> struct(U64, U64) {
+		if index == 0u64 {
+			return .(0u64, 0u64)
+		}
+		let lastIdx = self.LastIndex()
+		if index > lastIdx {
+			return .(0u64, lastIdx + 1u64)
+		}
+		let firstIdx = self.FirstIndex()
+		if index < firstIdx {
+			return .(self.snapshotMeta.term, self.snapshotMeta.index + 1u64)
+		}
+		let cTerm = match self.Term(index) {
+			.Ok(opt) => opt ?? 0u64
+			.Err(_) => return .(self.snapshotMeta.term, self.snapshotMeta.index + 1u64)
+		}
+		var cIdx = index
+		for cIdx > firstIdx {
+			let prevTerm = match self.Term(cIdx - 1u64) {
+				.Ok(opt) => opt ?? 0u64
+				.Err(_) => break
+			}
+			if prevTerm != cTerm {
+				break
+			}
+			cIdx -= 1u64
+		}
+		_ = term
+		.(cTerm, cIdx)
+	}
+
+	/// Finds the last index with term `<= term` starting at `hintIndex` (used by leader on reject).
+	pub fun FindLastIndexOfTerm(self, term: U64, hintIndex: U64) -> U64 {
+		let firstIdx = self.FirstIndex()
+		var idx = if hintIndex < self.LastIndex() {
+			hintIndex
+		} else {
+			self.LastIndex()
+		}
+		for idx >= firstIdx {
+			match self.Term(idx) {
+				.Ok(opt) => {
+					if let .Some(t) = opt {
+						if t == term {
+							return idx
+						}
+						if t < term {
+							return 0u64
+						}
+					}
+				}
+				.Err(_) => return 0u64
+			}
+			idx -= 1u64
+		}
+		if self.snapshotMeta.term == term && self.snapshotMeta.index > 0u64 {
+			return self.snapshotMeta.index
+		}
+		0u64
+	}
+
+	/// Attempts to append entries anchored at `(prevIndex, prevTerm)` and advance `committed`.
+	/// Returns `.Ok(.Some(newLastIndex))` on match, or `.Ok(.None)` on log mismatch.
+	pub fun MaybeAppend(
+		var self,
+		prevIndex: U64,
+		prevTerm: U64,
+		leaderCommit: U64,
+		incoming: List[LogEntry],
+	) -> ?U64 ! RaftError {
+		if !self.MatchTerm(prevIndex, prevTerm) {
+			return .Ok(.None)
+		}
+		let lastNew = prevIndex + incoming.Len() as U64
+		let ci = self.FindConflict(incoming)
+		if ci > 0u64 {
+			if ci <= self.committed {
+				return .Err(RaftError.New(.InvalidMessage, "conflict at already committed index"))
+			}
+			let offset = (ci - (prevIndex + 1u64)) as I64
+			let suffix = List[LogEntry].WithCapacity(incoming.Len() - offset)
+			var i = offset
+			for i < incoming.Len() {
+				suffix.Push(incoming[i])
+				i += 1
+			}
+			_ = try self.TruncateAndAppend(suffix)
+		}
+		if leaderCommit > self.committed {
+			let nextCommit = if leaderCommit < lastNew {
+				leaderCommit
+			} else {
+				lastNew
+			}
+			self.committed = nextCommit
+		}
+		.Ok(.Some(lastNew))
+	}
+
+	/// Copies up to `maxEntries` entries starting at `lo` (inclusive) up to `LastIndex()`.
+	pub fun SliceFrom(self, lo: U64, maxEntries: I64) -> List[LogEntry] ! RaftError {
+		if maxEntries <= 0 {
+			return .Ok([])
+		}
+		let snapIdx = self.snapshotMeta.index
+		if lo <= snapIdx {
+			return .Err(RaftError.New(.Compacted, "requested log slice is compacted"))
+		}
+		let lastIdx = self.LastIndex()
+		if lo > lastIdx {
+			return .Ok([])
+		}
+		let startOff = (lo - snapIdx - 1u64) as I64
+		let avail = self.entries.Len() - startOff
+		let count = if avail < maxEntries {
+			avail
+		} else {
+			maxEntries
+		}
+		let out = List[LogEntry].WithCapacity(count)
+		var i: I64 = 0
+		for i < count {
+			out.Push(CloneEntry(self.entries[startOff + i]))
+			i += 1
+		}
+		.Ok(out)
+	}
+
+	/// Returns entries strictly after `stableIndex` that need durable persistence.
+	pub fun UnstableEntries(self) -> List[LogEntry] {
+		let next = self.stableIndex + 1u64
+		let first = self.FirstIndex()
+		let startIdx = if next > first { next } else { first }
+		match self.SliceFrom(startIdx, self.entries.Len() + 1) {
+			.Ok(es) => es
+			.Err(_) => []
+		}
+	}
+
+	/// Marks entries up to `index` as persisted.
+	pub fun StableTo(var self, index: U64) {
+		if index > self.stableIndex && index <= self.LastIndex() {
+			self.stableIndex = index
+		}
+	}
+
+	/// Returns entries in `(applied, committed]` ready to be applied to the state machine.
+	pub fun NextCommittedEntries(self) -> List[LogEntry] {
+		let start = self.applied + 1u64
+		if start > self.committed {
+			return []
+		}
+		let first = self.FirstIndex()
+		let lo = if start > first { start } else { first }
+		if lo > self.committed {
+			return []
+		}
+		let count = (self.committed - lo + 1u64) as I64
+		match self.SliceFrom(lo, count) {
+			.Ok(es) => es
+			.Err(_) => []
+		}
+	}
+
+	/// Advances `applied` up to `index` (bounded by `committed`).
+	pub fun AppliedTo(var self, index: U64) {
+		if index > self.applied && index <= self.committed {
+			self.applied = index
+		}
+	}
+
+	/// Attempts to advance `committed` to `maxIndex` iff `Term(maxIndex) == currentTerm` (Raft §5.4.2).
+	pub fun MaybeCommit(var self, maxIndex: U64, currentTerm: U64) -> Bool {
+		if maxIndex > self.committed && self.MatchTerm(maxIndex, currentTerm) {
+			self.committed = maxIndex
+			return true
+		}
+		false
+	}
+
+	/// Restores a snapshot, dropping any superseded log prefix and advancing `committed`/`applied`/`stableIndex`.
+	pub fun Restore(var self, snap: Snapshot) -> Unit ! RaftError {
+		if snap.data.Len() > self.limits.maxSnapshotBytes {
+			return .Err(RaftError.New(.LimitExceeded, "snapshot exceeds maxSnapshotBytes"))
+		}
+		if snap.meta.voters.Len() > self.limits.maxClusterSize {
+			return .Err(RaftError.New(.LimitExceeded, "snapshot voters exceed maxClusterSize"))
+		}
+		if snap.meta.index <= self.committed {
+			return .Ok(.())
+		}
+		let oldSnapIdx = self.snapshotMeta.index
+		let newSnapIdx = snap.meta.index
+		let newEntries: List[LogEntry] = []
+		if self.MatchTerm(newSnapIdx, snap.meta.term) && newSnapIdx < self.LastIndex() {
+			let startOff = (newSnapIdx - oldSnapIdx) as I64
+			var i = startOff
+			for i < self.entries.Len() {
+				newEntries.Push(self.entries[i])
+				i += 1
+			}
+		}
+		self.snapshotMeta = SnapshotMeta{
+			index: newSnapIdx
+			term: snap.meta.term
+			voters: CloneU64List(snap.meta.voters)
+		}
+		self.snapshotData = CloneU8List(snap.data)
+		self.entries = newEntries
+		self.committed = newSnapIdx
+		self.applied = newSnapIdx
+		if self.stableIndex < newSnapIdx {
+			self.stableIndex = newSnapIdx
+		}
+		.Ok(.())
+	}
+
+	/// Compacts applied log entries up to `index` into a snapshot preserving `voters`.
+	pub fun Compact(var self, index: U64, stateData: List[U8], voters: List[U64]) -> Unit ! RaftError {
+		if stateData.Len() > self.limits.maxSnapshotBytes {
+			return .Err(RaftError.New(.LimitExceeded, "snapshot exceeds maxSnapshotBytes"))
+		}
+		if index <= self.snapshotMeta.index {
+			return .Ok(.())
+		}
+		if index > self.applied {
+			return .Err(RaftError.New(.InvalidConfig, "cannot compact beyond applied index"))
+		}
+		let snapTerm = match self.Term(index) {
+			.Ok(opt) => match opt {
+				.Some(t) => t
+				.None => return .Err(RaftError.New(.Compacted, "compact index out of bounds"))
+			}
+			.Err(e) => return .Err(e)
+		}
+		let oldSnapIdx = self.snapshotMeta.index
+		let dropCount = (index - oldSnapIdx) as I64
+		let remaining = self.entries.Len() - dropCount
+		let kept = List[LogEntry].WithCapacity(if remaining > 0 { remaining } else { 0 })
+		var i = dropCount
+		for i < self.entries.Len() {
+			kept.Push(self.entries[i])
+			i += 1
+		}
+		self.snapshotMeta = SnapshotMeta{ index: index; term: snapTerm; voters: CloneU64List(voters) }
+		self.snapshotData = CloneU8List(stateData)
+		self.entries = kept
+		.Ok(.())
+	}
+}

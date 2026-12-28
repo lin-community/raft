@@ -1,0 +1,467 @@
+//! Bounds-checked binary RPC frame codec with `core.mem.ReadUnaligned`/`WriteUnaligned`
+//! and pure `@NoGC` Castagnoli CRC32C frame integrity protection.
+//!
+//! Wire format:
+//! - `[0..4]`: magic `"LRFT"`
+//! - `[4]`: version (`1u8`)
+//! - `[5]`: message type (`MessageType`)
+//! - `[6]`: flags (bit 0 = `reject`, bit 1 = `hasSnapshot`)
+//! - `[7]`: reserved (`0u8`)
+//! - `[8..12]`: body length (`U32 LE`)
+//! - `[12..12+bodyLen]`: body (8 × `U64 LE` fixed header + context + entries + optional snapshot)
+//! - `[12+bodyLen..16+bodyLen]`: CRC32C (`U32 LE`) covering `[0..12+bodyLen)`
+
+import core.mem
+
+const WIRE_MAGIC_0: U8 = b'L'
+const WIRE_MAGIC_1: U8 = b'R'
+const WIRE_MAGIC_2: U8 = b'F'
+const WIRE_MAGIC_3: U8 = b'T'
+const WIRE_VERSION: U8 = 1u8
+const WIRE_HEADER_BYTES: I64 = 12
+const WIRE_FIXED_BODY_BYTES: I64 = 64
+const WIRE_CRC_BYTES: I64 = 4
+const WIRE_MIN_FRAME_BYTES: I64 = 12 + 64 + 4
+const WIRE_FLAG_REJECT: U8 = 1u8
+const WIRE_FLAG_SNAPSHOT: U8 = 2u8
+
+const CRC32C_TABLE: Slice[U32] = [
+	0x00000000u32, 0xF26B8303u32, 0xE13B70F7u32, 0x1350F3F4u32, 0xC79A971Fu32, 0x35F1141Cu32,
+	0x26A1E7E8u32, 0xD4CA64EBu32, 0x8AD958CFu32, 0x78B2DBCCu32, 0x6BE22838u32, 0x9989AB3Bu32,
+	0x4D43CFD0u32, 0xBF284CD3u32, 0xAC78BF27u32, 0x5E133C24u32, 0x105EC76Fu32, 0xE235446Cu32,
+	0xF165B798u32, 0x030E349Bu32, 0xD7C45070u32, 0x25AFD373u32, 0x36FF2087u32, 0xC494A384u32,
+	0x9A879FA0u32, 0x68EC1CA3u32, 0x7BBCEF57u32, 0x89D76C54u32, 0x5D1D08BFu32, 0xAF768BBCu32,
+	0xBC267848u32, 0x4E4DFB4Bu32, 0x20BD8EDEu32, 0xD2D60DDDu32, 0xC186FE29u32, 0x33ED7D2Au32,
+	0xE72719C1u32, 0x154C9AC2u32, 0x061C6936u32, 0xF477EA35u32, 0xAA64D611u32, 0x580F5512u32,
+	0x4B5FA6E6u32, 0xB93425E5u32, 0x6DFE410Eu32, 0x9F95C20Du32, 0x8CC531F9u32, 0x7EAEB2FAu32,
+	0x30E349B1u32, 0xC288CAB2u32, 0xD1D83946u32, 0x23B3BA45u32, 0xF779DEAEu32, 0x05125DADu32,
+	0x1642AE59u32, 0xE4292D5Au32, 0xBA3A117Eu32, 0x4851927Du32, 0x5B016189u32, 0xA96AE28Au32,
+	0x7DA08661u32, 0x8FCB0562u32, 0x9C9BF696u32, 0x6EF07595u32, 0x417B1DBCu32, 0xB3109EBFu32,
+	0xA0406D4Bu32, 0x522BEE48u32, 0x86E18AA3u32, 0x748A09A0u32, 0x67DAFA54u32, 0x95B17957u32,
+	0xCBA24573u32, 0x39C9C670u32, 0x2A993584u32, 0xD8F2B687u32, 0x0C38D26Cu32, 0xFE53516Fu32,
+	0xED03A29Bu32, 0x1F682198u32, 0x5125DAD3u32, 0xA34E59D0u32, 0xB01EAA24u32, 0x42752927u32,
+	0x96BF4DCCu32, 0x64D4CECFu32, 0x77843D3Bu32, 0x85EFBE38u32, 0xDBFC821Cu32, 0x2997011Fu32,
+	0x3AC7F2EBu32, 0xC8AC71E8u32, 0x1C661503u32, 0xEE0D9600u32, 0xFD5D65F4u32, 0x0F36E6F7u32,
+	0x61C69362u32, 0x93AD1061u32, 0x80FDE395u32, 0x72966096u32, 0xA65C047Du32, 0x5437877Eu32,
+	0x4767748Au32, 0xB50CF789u32, 0xEB1FCBADu32, 0x197448AEu32, 0x0A24BB5Au32, 0xF84F3859u32,
+	0x2C855CB2u32, 0xDEEEDFB1u32, 0xCDBE2C45u32, 0x3FD5AF46u32, 0x7198540Du32, 0x83F3D70Eu32,
+	0x90A324FAu32, 0x62C8A7F9u32, 0xB602C312u32, 0x44694011u32, 0x5739B3E5u32, 0xA55230E6u32,
+	0xFB410CC2u32, 0x092A8FC1u32, 0x1A7A7C35u32, 0xE811FF36u32, 0x3CDB9BDDu32, 0xCEB018DEu32,
+	0xDDE0EB2Au32, 0x2F8B6829u32, 0x82F63B78u32, 0x709DB87Bu32, 0x63CD4B8Fu32, 0x91A6C88Cu32,
+	0x456CAC67u32, 0xB7072F64u32, 0xA457DC90u32, 0x563C5F93u32, 0x082F63B7u32, 0xFA44E0B4u32,
+	0xE9141340u32, 0x1B7F9043u32, 0xCFB5F4A8u32, 0x3DDE77ABu32, 0x2E8E845Fu32, 0xDCE5075Cu32,
+	0x92A8FC17u32, 0x60C37F14u32, 0x73938CE0u32, 0x81F80FE3u32, 0x55326B08u32, 0xA759E80Bu32,
+	0xB4091BFFu32, 0x466298FCu32, 0x1871A4D8u32, 0xEA1A27DBu32, 0xF94AD42Fu32, 0x0B21572Cu32,
+	0xDFEB33C7u32, 0x2D80B0C4u32, 0x3ED04330u32, 0xCCBBC033u32, 0xA24BB5A6u32, 0x502036A5u32,
+	0x4370C551u32, 0xB11B4652u32, 0x65D122B9u32, 0x97BAA1BAu32, 0x84EA524Eu32, 0x7681D14Du32,
+	0x2892ED69u32, 0xDAF96E6Au32, 0xC9A99D9Eu32, 0x3BC21E9Du32, 0xEF087A76u32, 0x1D63F975u32,
+	0x0E330A81u32, 0xFC588982u32, 0xB21572C9u32, 0x407EF1CAu32, 0x532E023Eu32, 0xA145813Du32,
+	0x758FE5D6u32, 0x87E466D5u32, 0x94B49521u32, 0x66DF1622u32, 0x38CC2A06u32, 0xCAA7A905u32,
+	0xD9F75AF1u32, 0x2B9CD9F2u32, 0xFF56BD19u32, 0x0D3D3E1Au32, 0x1E6DCDEEu32, 0xEC064EEDu32,
+	0xC38D26C4u32, 0x31E6A5C7u32, 0x22B65633u32, 0xD0DDD530u32, 0x0417B1DBu32, 0xF67C32D8u32,
+	0xE52CC12Cu32, 0x1747422Fu32, 0x49547E0Bu32, 0xBB3FFD08u32, 0xA86F0EFCu32, 0x5A048DFFu32,
+	0x8ECEE914u32, 0x7CA56A17u32, 0x6FF599E3u32, 0x9D9E1AE0u32, 0xD3D3E1ABu32, 0x21B862A8u32,
+	0x32E8915Cu32, 0xC083125Fu32, 0x144976B4u32, 0xE622F5B7u32, 0xF5720643u32, 0x07198540u32,
+	0x590AB964u32, 0xAB613A67u32, 0xB831C993u32, 0x4A5A4A90u32, 0x9E902E7Bu32, 0x6CFBAD78u32,
+	0x7FAB5E8Cu32, 0x8DC0DD8Fu32, 0xE330A81Au32, 0x115B2B19u32, 0x020BD8EDu32, 0xF0605BEEu32,
+	0x24AA3F05u32, 0xD6C1BC06u32, 0xC5914FF2u32, 0x37FACCF1u32, 0x69E9F0D5u32, 0x9B8273D6u32,
+	0x88D28022u32, 0x7AB90321u32, 0xAE7367CAu32, 0x5C18E4C9u32, 0x4F48173Du32, 0xBD23943Eu32,
+	0xF36E6F75u32, 0x0105EC76u32, 0x12551F82u32, 0xE03E9C81u32, 0x34F4F86Au32, 0xC69F7B69u32,
+	0xD5CF889Du32, 0x27A40B9Eu32, 0x79B737BAu32, 0x8BDCB4B9u32, 0x988C474Du32, 0x6AE7C44Eu32,
+	0xBE2DA0A5u32, 0x4C4623A6u32, 0x5F16D052u32, 0xAD7D5351u32,
+]
+
+/// Pure `@NoGC` Castagnoli CRC32C (polynomial `0x82F63B78`, `.rodata` table) for frame integrity.
+@NoGC
+pub fun RaftCrc32c(data: Slice[U8]) -> U32 {
+	var crc: U32 = 0xFFFFFFFFu32
+	let n = data.Len()
+	fixed (data, CRC32C_TABLE) {
+		// SAFETY: `data` is pinned with length `n`; `((crc ^ byte) & 0xFF)` strictly indexes `[0, 256)`.
+		unsafe {
+			let p = data.AsPtr()
+			let tp = CRC32C_TABLE.AsPtr()
+			var i: I64 = 0
+			for n - i >= 4 {
+				let c0 = *(tp + ((crc ^ (*(p + i) as U32)) & 0xFFu32) as I64) ^ (crc >> 8u32)
+				let c1 = *(tp + ((c0 ^ (*(p + i + 1) as U32)) & 0xFFu32) as I64) ^ (c0 >> 8u32)
+				let c2 = *(tp + ((c1 ^ (*(p + i + 2) as U32)) & 0xFFu32) as I64) ^ (c1 >> 8u32)
+				crc = *(tp + ((c2 ^ (*(p + i + 3) as U32)) & 0xFFu32) as I64) ^ (c2 >> 8u32)
+				i += 4
+			}
+			for i < n {
+				crc = *(tp + ((crc ^ (*(p + i) as U32)) & 0xFFu32) as I64) ^ (crc >> 8u32)
+				i += 1
+			}
+		}
+	}
+	~crc
+}
+
+fun AppendU32LE(dst: List[U8], v: U32) {
+	let old = dst.Len()
+	dst.Reserve(4)
+	// SAFETY: `Reserve(4)` guarantees capacity >= `old + 4`; all 4 bytes are written immediately.
+	unsafe {
+		dst.SetLen(old + 4)
+	}
+	let s = dst.AsSlice()
+	fixed (s) {
+		// SAFETY: `s` is pinned with length `old + 4`; writing 4 bytes at `old` is in bounds.
+		unsafe {
+			mem.WriteUnaligned[U32]((s.AsPtr() + old) as *U32, v)
+		}
+	}
+}
+
+fun AppendU64LE(dst: List[U8], v: U64) {
+	let old = dst.Len()
+	dst.Reserve(8)
+	// SAFETY: `Reserve(8)` guarantees capacity >= `old + 8`; all 8 bytes are written immediately.
+	unsafe {
+		dst.SetLen(old + 8)
+	}
+	let s = dst.AsSlice()
+	fixed (s) {
+		// SAFETY: `s` is pinned with length `old + 8`; writing 8 bytes at `old` is in bounds.
+		unsafe {
+			mem.WriteUnaligned[U64]((s.AsPtr() + old) as *U64, v)
+		}
+	}
+}
+
+/// Encodes `msg` into a new CRC32C-protected binary frame, enforcing `limits`.
+pub fun EncodeMessage(msg: Message, limits: RaftLimits) -> List[U8] ! RaftError {
+	let out = List[U8].WithCapacity(WIRE_MIN_FRAME_BYTES + msg.context.Len() + msg.entries.Len() * 32)
+	try EncodeMessageInto(msg, out, limits)
+	.Ok(out)
+}
+
+/// Appends the CRC32C-protected binary encoding of `msg` to `dst`, enforcing `limits`.
+pub fun EncodeMessageInto(msg: Message, dst: List[U8], limits: RaftLimits) -> Unit ! RaftError {
+	if msg.context.Len() > limits.maxReadContextBytes {
+		return .Err(RaftError.New(.LimitExceeded, "message context exceeds maxReadContextBytes"))
+	}
+	if msg.entries.Len() > limits.maxEntriesPerMsg {
+		return .Err(RaftError.New(.LimitExceeded, "message entries exceed maxEntriesPerMsg"))
+	}
+	let startOff = dst.Len()
+	var flags: U8 = 0u8
+	if msg.reject {
+		flags = flags | WIRE_FLAG_REJECT
+	}
+	if msg.snapshot != .None {
+		flags = flags | WIRE_FLAG_SNAPSHOT
+	}
+	dst.Reserve(WIRE_MIN_FRAME_BYTES)
+	dst.Push(WIRE_MAGIC_0)
+	dst.Push(WIRE_MAGIC_1)
+	dst.Push(WIRE_MAGIC_2)
+	dst.Push(WIRE_MAGIC_3)
+	dst.Push(WIRE_VERSION)
+	dst.Push(MsgTypeToU8(msg.msgType))
+	dst.Push(flags)
+	dst.Push(0u8)
+	// Placeholder for body length (patched after encoding).
+	AppendU32LE(dst, 0u32)
+
+	let bodyStart = dst.Len()
+	AppendU64LE(dst, msg.from)
+	AppendU64LE(dst, msg.to)
+	AppendU64LE(dst, msg.term)
+	AppendU64LE(dst, msg.logTerm)
+	AppendU64LE(dst, msg.index)
+	AppendU64LE(dst, msg.commit)
+	AppendU64LE(dst, msg.conflictTerm)
+	AppendU64LE(dst, msg.conflictIndex)
+
+	// Context
+	AppendU32LE(dst, msg.context.Len() as U32)
+	if msg.context.Len() > 0 {
+		dst.AppendSlice(msg.context.AsSlice())
+	}
+
+	// Entries
+	AppendU32LE(dst, msg.entries.Len() as U32)
+	var i: I64 = 0
+	for i < msg.entries.Len() {
+		let e = msg.entries[i]
+		if e.data.Len() > limits.maxEntryBytes {
+			return .Err(RaftError.New(.LimitExceeded, "log entry payload exceeds maxEntryBytes"))
+		}
+		AppendU64LE(dst, e.term)
+		AppendU64LE(dst, e.index)
+		dst.Push(EntryTypeToU8(e.entryType))
+		AppendU32LE(dst, e.data.Len() as U32)
+		if e.data.Len() > 0 {
+			dst.AppendSlice(e.data.AsSlice())
+		}
+		i += 1
+	}
+
+	// Optional snapshot
+	if let .Some(snap) = msg.snapshot {
+		if snap.meta.voters.Len() > limits.maxClusterSize {
+			return .Err(RaftError.New(.LimitExceeded, "snapshot voters exceed maxClusterSize"))
+		}
+		if snap.data.Len() > limits.maxSnapshotBytes {
+			return .Err(RaftError.New(.LimitExceeded, "snapshot payload exceeds maxSnapshotBytes"))
+		}
+		AppendU64LE(dst, snap.meta.index)
+		AppendU64LE(dst, snap.meta.term)
+		AppendU32LE(dst, snap.meta.voters.Len() as U32)
+		var vi: I64 = 0
+		for vi < snap.meta.voters.Len() {
+			AppendU64LE(dst, snap.meta.voters[vi])
+			vi += 1
+		}
+		AppendU32LE(dst, snap.data.Len() as U32)
+		if snap.data.Len() > 0 {
+			dst.AppendSlice(snap.data.AsSlice())
+		}
+	}
+
+	let bodyLen = dst.Len() - bodyStart
+	if bodyLen + WIRE_HEADER_BYTES + WIRE_CRC_BYTES > limits.maxFrameBytes {
+		return .Err(RaftError.New(.LimitExceeded, "encoded frame exceeds maxFrameBytes"))
+	}
+
+	let s = dst.AsSlice()
+	fixed (s) {
+		// SAFETY: `startOff + 8 + 4 <= dst.Len()`; writes body length into reserved header slot.
+		unsafe {
+			mem.WriteUnaligned[U32]((s.AsPtr() + startOff + 8) as *U32, bodyLen as U32)
+		}
+	}
+	let crc = RaftCrc32c(dst.AsSlice()[startOff..dst.Len()])
+	AppendU32LE(dst, crc)
+	.Ok(.())
+}
+
+/// Decodes and CRC32C-verifies a binary RPC frame using overflow-safe subtraction bounds.
+pub fun DecodeMessage(raw: Slice[U8], limits: RaftLimits) -> Message ! RaftError {
+	let totalLen = raw.Len()
+	if totalLen > limits.maxFrameBytes {
+		return .Err(RaftError.New(.LimitExceeded, "frame exceeds maxFrameBytes"))
+	}
+	if totalLen < WIRE_MIN_FRAME_BYTES {
+		return .Err(RaftError.New(.InvalidCodec, "frame shorter than minimum size"))
+	}
+	if raw[0] != WIRE_MAGIC_0 || raw[1] != WIRE_MAGIC_1 || raw[2] != WIRE_MAGIC_2 || raw[3] != WIRE_MAGIC_3 {
+		return .Err(RaftError.New(.InvalidCodec, "invalid frame magic"))
+	}
+	if raw[4] != WIRE_VERSION {
+		return .Err(RaftError.New(.InvalidCodec, "unsupported frame version"))
+	}
+	let msgType = try MsgTypeFromU8(raw[5])
+	let flags = raw[6]
+	if (flags & ~(WIRE_FLAG_REJECT | WIRE_FLAG_SNAPSHOT)) != 0u8 || raw[7] != 0u8 {
+		return .Err(RaftError.New(.InvalidCodec, "invalid frame flags or reserved byte"))
+	}
+
+	let bodyLen: I64 = fixed (raw) {
+		// SAFETY: `totalLen >= WIRE_MIN_FRAME_BYTES` (80) guarantees bytes `[8..12)` exist.
+		unsafe {
+			mem.ReadUnaligned[U32]((raw.AsPtr() + 8) as *U32) as I64
+		}
+	}
+	if bodyLen < WIRE_FIXED_BODY_BYTES || bodyLen > totalLen - WIRE_HEADER_BYTES - WIRE_CRC_BYTES {
+		return .Err(RaftError.New(.InvalidCodec, "invalid frame body length"))
+	}
+	let bodyEnd = WIRE_HEADER_BYTES + bodyLen
+	if bodyEnd + WIRE_CRC_BYTES != totalLen {
+		return .Err(RaftError.New(.InvalidCodec, "unexpected trailing bytes in frame"))
+	}
+
+	let wantCrc: U32 = fixed (raw) {
+		// SAFETY: `bodyEnd + 4 == totalLen` guarantees CRC trailer lies inside `raw`.
+		unsafe {
+			mem.ReadUnaligned[U32]((raw.AsPtr() + bodyEnd) as *U32)
+		}
+	}
+	let gotCrc = RaftCrc32c(raw[0..bodyEnd])
+	if gotCrc != wantCrc {
+		return .Err(RaftError.New(.InvalidCodec, "frame CRC32C mismatch"))
+	}
+
+	var pos: I64 = WIRE_HEADER_BYTES
+	var from: U64 = 0u64
+	var to: U64 = 0u64
+	var term: U64 = 0u64
+	var logTerm: U64 = 0u64
+	var index: U64 = 0u64
+	var commit: U64 = 0u64
+	var conflictTerm: U64 = 0u64
+	var conflictIndex: U64 = 0u64
+
+	fixed (raw) {
+		// SAFETY: `bodyLen >= WIRE_FIXED_BODY_BYTES` (64) guarantees `[12..76)` are valid.
+		unsafe {
+			let p = raw.AsPtr() + pos
+			from = mem.ReadUnaligned[U64](p as *U64)
+			to = mem.ReadUnaligned[U64]((p + 8) as *U64)
+			term = mem.ReadUnaligned[U64]((p + 16) as *U64)
+			logTerm = mem.ReadUnaligned[U64]((p + 24) as *U64)
+			index = mem.ReadUnaligned[U64]((p + 32) as *U64)
+			commit = mem.ReadUnaligned[U64]((p + 40) as *U64)
+			conflictTerm = mem.ReadUnaligned[U64]((p + 48) as *U64)
+			conflictIndex = mem.ReadUnaligned[U64]((p + 56) as *U64)
+		}
+	}
+	pos += WIRE_FIXED_BODY_BYTES
+
+	// Context
+	if bodyEnd - pos < 4 {
+		return .Err(RaftError.New(.InvalidCodec, "truncated context length"))
+	}
+	let ctxLen: I64 = fixed (raw) {
+		// SAFETY: `bodyEnd - pos >= 4` guarantees 4 readable bytes at `pos`.
+		unsafe {
+			mem.ReadUnaligned[U32]((raw.AsPtr() + pos) as *U32) as I64
+		}
+	}
+	pos += 4
+	if ctxLen < 0 || ctxLen > limits.maxReadContextBytes || ctxLen > bodyEnd - pos {
+		return .Err(RaftError.New(.InvalidCodec, "invalid or oversized context payload"))
+	}
+	let ctx = List[U8].WithCapacity(ctxLen)
+	if ctxLen > 0 {
+		ctx.AppendSlice(raw[pos..pos + ctxLen])
+	}
+	pos += ctxLen
+
+	// Entries
+	if bodyEnd - pos < 4 {
+		return .Err(RaftError.New(.InvalidCodec, "truncated entry count"))
+	}
+	let entryCount: I64 = fixed (raw) {
+		// SAFETY: `bodyEnd - pos >= 4` guarantees 4 readable bytes at `pos`.
+		unsafe {
+			mem.ReadUnaligned[U32]((raw.AsPtr() + pos) as *U32) as I64
+		}
+	}
+	pos += 4
+	if entryCount < 0 || entryCount > limits.maxEntriesPerMsg {
+		return .Err(RaftError.New(.LimitExceeded, "entry count exceeds maxEntriesPerMsg"))
+	}
+	if entryCount > 0 && entryCount > (bodyEnd - pos) / 21 {
+		return .Err(RaftError.New(.InvalidCodec, "truncated entries for declared count"))
+	}
+	let entries = List[LogEntry].WithCapacity(entryCount)
+	var i: I64 = 0
+	for i < entryCount {
+		if bodyEnd - pos < 21 {
+			return .Err(RaftError.New(.InvalidCodec, "truncated log entry header"))
+		}
+		var eTerm: U64 = 0u64
+		var eIdx: U64 = 0u64
+		var eTypeByte: U8 = 0u8
+		var eLen: I64 = 0
+		fixed (raw) {
+			// SAFETY: `bodyEnd - pos >= 21` guarantees 21 readable bytes at `pos`.
+			unsafe {
+				let p = raw.AsPtr() + pos
+				eTerm = mem.ReadUnaligned[U64](p as *U64)
+				eIdx = mem.ReadUnaligned[U64]((p + 8) as *U64)
+				eTypeByte = *(p + 16)
+				eLen = mem.ReadUnaligned[U32]((p + 17) as *U32) as I64
+			}
+		}
+		pos += 21
+		let eType = try EntryTypeFromU8(eTypeByte)
+		if eLen < 0 || eLen > limits.maxEntryBytes || eLen > bodyEnd - pos {
+			return .Err(RaftError.New(.InvalidCodec, "invalid or oversized entry payload"))
+		}
+		let data = List[U8].WithCapacity(eLen)
+		if eLen > 0 {
+			data.AppendSlice(raw[pos..pos + eLen])
+		}
+		pos += eLen
+		entries.Push(LogEntry{
+			term: eTerm
+			index: eIdx
+			entryType: eType
+			data: data
+		})
+		i += 1
+	}
+
+	// Optional snapshot
+	var snapOpt: ?Snapshot = .None
+	if (flags & WIRE_FLAG_SNAPSHOT) != 0u8 {
+		if bodyEnd - pos < 24 {
+			return .Err(RaftError.New(.InvalidCodec, "truncated snapshot header"))
+		}
+		var sIdx: U64 = 0u64
+		var sTerm: U64 = 0u64
+		var voterCount: I64 = 0
+		fixed (raw) {
+			// SAFETY: `bodyEnd - pos >= 24` guarantees 24 readable bytes at `pos`.
+			unsafe {
+				let p = raw.AsPtr() + pos
+				sIdx = mem.ReadUnaligned[U64](p as *U64)
+				sTerm = mem.ReadUnaligned[U64]((p + 8) as *U64)
+				voterCount = mem.ReadUnaligned[U32]((p + 16) as *U32) as I64
+			}
+		}
+		pos += 20
+		if voterCount < 0 || voterCount > limits.maxClusterSize || voterCount > (bodyEnd - pos) / 8 {
+			return .Err(RaftError.New(.InvalidCodec, "invalid snapshot voter count"))
+		}
+		let voters = List[U64].WithCapacity(voterCount)
+		var vi: I64 = 0
+		for vi < voterCount {
+			let vid: U64 = fixed (raw) {
+				// SAFETY: `voterCount <= (bodyEnd - pos) / 8` guarantees 8 readable bytes per voter.
+				unsafe {
+					mem.ReadUnaligned[U64]((raw.AsPtr() + pos) as *U64)
+				}
+			}
+			pos += 8
+			voters.Push(vid)
+			vi += 1
+		}
+		if bodyEnd - pos < 4 {
+			return .Err(RaftError.New(.InvalidCodec, "truncated snapshot payload length"))
+		}
+		let snapLen: I64 = fixed (raw) {
+			// SAFETY: `bodyEnd - pos >= 4` guarantees 4 readable bytes at `pos`.
+			unsafe {
+				mem.ReadUnaligned[U32]((raw.AsPtr() + pos) as *U32) as I64
+			}
+		}
+		pos += 4
+		if snapLen < 0 || snapLen > limits.maxSnapshotBytes || snapLen > bodyEnd - pos {
+			return .Err(RaftError.New(.InvalidCodec, "invalid or oversized snapshot payload"))
+		}
+		let snapData = List[U8].WithCapacity(snapLen)
+		if snapLen > 0 {
+			snapData.AppendSlice(raw[pos..pos + snapLen])
+		}
+		pos += snapLen
+		snapOpt = .Some(Snapshot{
+			meta: SnapshotMeta{ index: sIdx; term: sTerm; voters: voters }
+			data: snapData
+		})
+	}
+
+	if pos != bodyEnd {
+		return .Err(RaftError.New(.InvalidCodec, "unexpected trailing bytes inside frame body"))
+	}
+
+	.Ok(Message{
+		msgType: msgType
+		from: from
+		to: to
+		term: term
+		logTerm: logTerm
+		index: index
+		entries: entries
+		commit: commit
+		reject: (flags & WIRE_FLAG_REJECT) != 0u8
+		conflictTerm: conflictTerm
+		conflictIndex: conflictIndex
+		snapshot: snapOpt
+		context: ctx
+	})
+}
