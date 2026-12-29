@@ -244,6 +244,13 @@ def RaftLog {
 			return .Ok(.None)
 		}
 		let lastNew = prevIndex + incoming.Len() as U64
+		var vi: I64 = 0
+		for vi < incoming.Len() {
+			if incoming[vi].index != prevIndex + 1u64 + vi as U64 {
+				return .Err(RaftError.New(.InvalidMessage, "non-contiguous AppendEntries entry index"))
+			}
+			vi += 1
+		}
 		let ci = self.FindConflict(incoming)
 		if ci > 0u64 {
 			if ci <= self.committed {
@@ -357,6 +364,16 @@ def RaftLog {
 		}
 		if snap.meta.voters.Len() > self.limits.maxClusterSize {
 			return .Err(RaftError.New(.LimitExceeded, "snapshot voters exceed maxClusterSize"))
+		}
+		if snap.meta.index > 0u64 && snap.meta.voters.Len() == 0 {
+			return .Err(RaftError.New(.InvalidMessage, "snapshot voters must not be empty"))
+		}
+		var vi: I64 = 0
+		for vi < snap.meta.voters.Len() {
+			if snap.meta.voters[vi] == 0u64 {
+				return .Err(RaftError.New(.InvalidMessage, "snapshot voter id must be non-zero"))
+			}
+			vi += 1
 		}
 		if snap.meta.index <= self.committed {
 			return .Ok(.())

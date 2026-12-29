@@ -161,13 +161,22 @@ def RaftNode {
 
 	/// Restores durable `HardState`, log entries, and optional snapshot after restart.
 	pub fun RestoreState(var self, hs: HardState, snap: ?Snapshot, entries: List[LogEntry]) -> Unit ! RaftError {
+		if hs.term < self.term {
+			return .Err(RaftError.New(.InvalidConfig, "cannot restore state with regressed term"))
+		}
 		if let .Some(s) = snap {
+			if hs.term < s.meta.term {
+				return .Err(RaftError.New(.InvalidConfig, "HardState term precedes snapshot term"))
+			}
 			try self.log.Restore(s)
 			self.voters = CloneU64List(s.meta.voters)
 			self.RebuildProgress()
 		}
 		if entries.Len() > 0 {
 			_ = try self.log.TruncateAndAppend(entries)
+		}
+		if hs.term < self.log.LastTerm() {
+			return .Err(RaftError.New(.InvalidConfig, "HardState term precedes log last term"))
 		}
 		self.term = hs.term
 		self.vote = hs.vote
@@ -723,6 +732,10 @@ def RaftNode {
 				self.SendAppendOrSnapshot(pidx)
 			}
 		} else {
+			// Ignore stale out-of-order rejection for indices already confirmed matched.
+			if msg.index < self.progress[pidx].matchIdx {
+				return
+			}
 			// Fast conflict backtracking (Ongaro §5.3).
 			var newNext: U64 = 1u64
 			if msg.conflictTerm > 0u64 {
@@ -746,6 +759,9 @@ def RaftNode {
 				} else {
 					1u64
 				}
+			}
+			if newNext <= self.progress[pidx].matchIdx {
+				newNext = self.progress[pidx].matchIdx + 1u64
 			}
 			if newNext == 0u64 {
 				newNext = 1u64

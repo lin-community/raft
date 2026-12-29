@@ -7,7 +7,7 @@
 //! and a bounds-checked CRC32C binary RPC wire codec.
 
 /// Package version string.
-pub const VERSION: String = "0.1.0"
+pub const VERSION: String = "0.1.1"
 
 /// Returns the `raft` package version string.
 @NoGC

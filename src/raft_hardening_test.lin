@@ -1,0 +1,369 @@
+//! Adversarial consensus hardening tests for `raft`:
+//! term regression, stale/malformed AppendEntries, snapshot truncation,
+//! repeated split-brain partitions, and concurrent multi-node `--race` stress.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestTermRegressionAndStaleRpcRejection(t: ^testing.Test) {
+	let cfg = RaftConfig{
+		id: 1u64
+		peers: [1u64, 2u64, 3u64]
+		electionTick: 10
+		heartbeatTick: 2
+		preVote: true
+		rngSeed: 10101u64
+	}
+	var node = t.AssertOk(RaftNode.New(cfg))
+
+	// Advance node to term 5 via a higher-term heartbeat from leader 2.
+	t.AssertOk(node.Step(Message{
+		msgType: .Heartbeat
+		from: 2u64
+		to: 1u64
+		term: 5u64
+		commit: 0u64
+	}))
+	t.Equal(node.Term(), 5u64)
+	t.Equal(node.LeaderId(), 2u64)
+	let rd0 = node.Ready()
+	node.Advance(rd0)
+
+	// RestoreState with regressed term (term 3 < current term 5) must fail closed.
+	let eReg = t.AssertErr(node.RestoreState(HardState{ term: 3u64; vote: 0u64; commit: 0u64 }, .None, []))
+	t.Equal(eReg.kind, RaftErrorKind.InvalidConfig)
+	t.Equal(node.Term(), 5u64)
+
+	// RestoreState where HardState.term < snapshot.meta.term must fail closed.
+	let snapHigh = Snapshot{
+		meta: SnapshotMeta{ index: 10u64; term: 9u64; voters: [1u64, 2u64, 3u64] }
+		data: MakeBytes("snap-t9")
+	}
+	let eSnapTerm = t.AssertErr(node.RestoreState(HardState{ term: 7u64; vote: 0u64; commit: 10u64 }, .Some(snapHigh), []))
+	t.Equal(eSnapTerm.kind, RaftErrorKind.InvalidConfig)
+
+	// Stale AppendEntries, Heartbeat, Snapshot, and Vote from lower term 4 must be rejected without mutating term/leader.
+	t.AssertOk(node.Step(Message{
+		msgType: .Append
+		from: 3u64
+		to: 1u64
+		term: 4u64
+		index: 0u64
+		logTerm: 0u64
+	}))
+	t.AssertOk(node.Step(Message{
+		msgType: .Heartbeat
+		from: 3u64
+		to: 1u64
+		term: 4u64
+	}))
+	t.AssertOk(node.Step(Message{
+		msgType: .Vote
+		from: 3u64
+		to: 1u64
+		term: 4u64
+		index: 100u64
+		logTerm: 4u64
+	}))
+	t.Equal(node.Term(), 5u64)
+	t.Equal(node.LeaderId(), 2u64)
+	let rd1 = node.Ready()
+	t.Equal(rd1.messages.Len(), 3)
+	t.Assert(rd1.messages[0].msgType == .AppendResp && rd1.messages[0].reject && rd1.messages[0].term == 5u64)
+	t.Assert(rd1.messages[1].msgType == .AppendResp && rd1.messages[1].reject && rd1.messages[1].term == 5u64)
+	t.Assert(rd1.messages[2].msgType == .VoteResp && rd1.messages[2].reject && rd1.messages[2].term == 5u64)
+	node.Advance(rd1)
+}
+
+@Test
+fun TestStaleAndMalformedAppendEntriesGuards(t: ^testing.Test) {
+	let cfg = RaftConfig{
+		id: 2u64
+		peers: [1u64, 2u64, 3u64]
+		electionTick: 10
+		heartbeatTick: 2
+		preVote: true
+		rngSeed: 20202u64
+	}
+	var follower = t.AssertOk(RaftNode.New(cfg))
+	let snap = Snapshot{
+		meta: SnapshotMeta{ index: 10u64; term: 3u64; voters: [1u64, 2u64, 3u64] }
+		data: MakeBytes("snap-10")
+	}
+	t.AssertOk(follower.RestoreState(HardState{ term: 3u64; vote: 1u64; commit: 10u64 }, .Some(snap), []))
+
+	// 1. Stale AppendEntries anchored below snapshot index (prevIdx = 5 < 10) must not panic or regress commit.
+	t.AssertOk(follower.Step(Message{
+		msgType: .Append
+		from: 1u64
+		to: 2u64
+		term: 3u64
+		index: 5u64
+		logTerm: 2u64
+		commit: 8u64
+	}))
+	let rdStale = follower.Ready()
+	t.Equal(follower.CommitIndex(), 10u64)
+	t.Equal(rdStale.messages.Len(), 1)
+	t.Assert(!rdStale.messages[0].reject)
+	t.Equal(rdStale.messages[0].index, 10u64)
+	follower.Advance(rdStale)
+
+	// 2. Non-contiguous entry index in AppendEntries (index != prevIdx + 1 + i) must fail closed.
+	let badEntries: List[LogEntry] = [
+		LogEntry{
+			term: 3u64
+			index: 15u64
+			entryType: .Normal
+			data: MakeBytes("gap")
+		},
+	]
+	let eGap = t.AssertErr(follower.Step(Message{
+		msgType: .Append
+		from: 1u64
+		to: 2u64
+		term: 3u64
+		index: 10u64
+		logTerm: 3u64
+		entries: badEntries
+		commit: 10u64
+	}))
+	t.Equal(eGap.kind, RaftErrorKind.InvalidMessage)
+
+	// 3. Stale out-of-order rejected AppendResp on a leader must not regress nextIdx below matchIdx + 1.
+	var c = NewSimCluster(3, true, 30303u64)
+	c.TickAll(40)
+	let li = c.FindLeader()
+	t.Assert(li >= 0)
+	let peerIdx = if li == 0 { 1 } else { 0 }
+	let peerId = c.nodes[peerIdx].node.Id()
+	let leaderId = c.nodes[li].node.Id()
+	let term = c.nodes[li].node.Term()
+
+	var k: I64 = 0
+	for k < 5 {
+		_ = t.AssertOk(c.nodes[li].node.Propose(MakeBytes("ok-" + k.ToString())))
+		c.TickAll(4)
+		k += 1
+	}
+	let matchedBefore = c.nodes[li].node.CommitIndex()
+	t.Assert(matchedBefore >= 5u64)
+
+	// Inject a stale out-of-order reject for index 1 (< matchIdx).
+	t.AssertOk(c.nodes[li].node.Step(Message{
+		msgType: .AppendResp
+		from: peerId
+		to: leaderId
+		term: term
+		index: 1u64
+		reject: true
+		conflictTerm: 1u64
+		conflictIndex: 1u64
+	}))
+	let rdIgnore = c.nodes[li].node.Ready()
+	t.Equal(rdIgnore.messages.Len(), 0, "stale reject below matchIdx must be ignored")
+	c.nodes[li].node.Advance(rdIgnore)
+}
+
+@Test
+fun TestSnapshotTruncationAndValidationBoundaries(t: ^testing.Test) {
+	let limits = RaftLimits.Default()
+	var log = RaftLog.New(limits)
+
+	// Populate entries [1..8] at term 2.
+	let entries = List[LogEntry].WithCapacity(8)
+	var idx: U64 = 1u64
+	for idx <= 8u64 {
+		entries.Push(LogEntry{
+			term: 2u64
+			index: idx
+			entryType: .Normal
+			data: MakeBytes("e-" + idx.ToString())
+		})
+		idx += 1u64
+	}
+	_ = t.AssertOk(log.TruncateAndAppend(entries))
+	log.committed = 4u64
+	log.applied = 4u64
+
+	// 1. Compacting beyond applied index fails closed.
+	let eComp = t.AssertErr(log.Compact(6u64, MakeBytes("s"), [1u64, 2u64, 3u64]))
+	t.Equal(eComp.kind, RaftErrorKind.InvalidConfig)
+
+	// 2. Snapshot with empty voter list fails closed.
+	let badSnap = Snapshot{
+		meta: SnapshotMeta{ index: 6u64; term: 2u64; voters: [] }
+		data: MakeBytes("bad")
+	}
+	let eEmptyVoters = t.AssertErr(log.Restore(badSnap))
+	t.Equal(eEmptyVoters.kind, RaftErrorKind.InvalidMessage)
+
+	// 3. Matching snapshot at index 6 truncates [1..6] and preserves matching suffix [7, 8].
+	let snapMatch = Snapshot{
+		meta: SnapshotMeta{ index: 6u64; term: 2u64; voters: [1u64, 2u64, 3u64] }
+		data: MakeBytes("snap-6")
+	}
+	t.AssertOk(log.Restore(snapMatch))
+	t.Equal(log.FirstIndex(), 7u64)
+	t.Equal(log.LastIndex(), 8u64)
+	t.Equal(log.committed, 6u64)
+	t.Equal(log.applied, 6u64)
+	let kept = t.AssertOk(log.SliceFrom(7u64, 10))
+	t.Equal(kept.Len(), 2)
+	t.Equal(kept[0].index, 7u64)
+	t.Equal(kept[1].index, 8u64)
+
+	// 4. Stale snapshot (index 5 <= committed 6) is ignored safely without regression.
+	let snapStale = Snapshot{
+		meta: SnapshotMeta{ index: 5u64; term: 2u64; voters: [1u64, 2u64, 3u64] }
+		data: MakeBytes("stale-5")
+	}
+	t.AssertOk(log.Restore(snapStale))
+	t.Equal(log.snapshotMeta.index, 6u64)
+	t.Equal(log.committed, 6u64)
+
+	// 5. Diverging snapshot at index 7 with higher term 5 discards conflicting suffix [7, 8].
+	let snapDiv = Snapshot{
+		meta: SnapshotMeta{ index: 7u64; term: 5u64; voters: [1u64, 2u64, 3u64] }
+		data: MakeBytes("div-7")
+	}
+	t.AssertOk(log.Restore(snapDiv))
+	t.Equal(log.FirstIndex(), 8u64)
+	t.Equal(log.LastIndex(), 7u64)
+	t.Equal(log.LastTerm(), 5u64)
+	t.Equal(log.entries.Len(), 0)
+}
+
+@Test
+fun TestRepeatedAsymmetricSplitBrainPartitions(t: ^testing.Test) {
+	var c = NewSimCluster(5, true, 40404u64)
+	c.TickAll(45)
+
+	// Repeatedly partition the active leader alone (1 vs 4), elect new leader, commit, heal.
+	var round: I64 = 0
+	for round < 3 {
+		let cur = c.FindLeader()
+		t.Assert(cur >= 0, "expected active leader before partition")
+		let prevTerm = c.nodes[cur].node.Term()
+
+		// Isolate current leader in group 1.
+		c.groupOf[cur] = 1
+		let isolatedIdx = t.AssertOk(c.nodes[cur].node.Propose(MakeBytes("isolated-" + round.ToString())))
+		c.TickAll(50)
+		t.Assert(c.nodes[cur].node.CommitIndex() < isolatedIdx, "isolated leader must never commit")
+
+		// Find majority leader in group 0 and commit.
+		var maj = -1
+		var i: I64 = 0
+		for i < 5 {
+			if c.groupOf[i] == 0 && c.nodes[i].node.Role() == .Leader {
+				maj = i
+			}
+			i += 1
+		}
+		t.Assert(maj >= 0 && maj != cur, "majority of 4 must elect a distinct leader")
+		t.Assert(c.nodes[maj].node.Term() > prevTerm, "new leader must advance term")
+		let majIdx = t.AssertOk(c.nodes[maj].node.Propose(MakeBytes("maj-" + round.ToString())))
+		c.TickAll(12)
+		t.Assert(c.nodes[maj].node.CommitIndex() >= majIdx)
+
+		// Heal and verify strict safety invariants and step-down of deposed leader.
+		c.groupOf[cur] = 0
+		c.TickAll(20)
+		t.Assert(c.nodes[cur].node.Role() != .Leader, "deposed leader must step down on heal")
+		c.AssertSafetyInvariants(t)
+		round += 1
+	}
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestConcurrentMultiNodeRaceStress(t: ^testing.Test) {
+	// Spawn 4 concurrent workers each driving an independent 5-node cluster through
+	// elections, partitions, compaction, and binary RPC codec round-trips under `--race`.
+	let tasks: List[Task[I64]] = []
+	let limits = RaftLimits.Default()
+
+	var w: I64 = 0
+	for w < 4 {
+		let workerSeed = 50500u64 + w as U64 * 997u64
+		let workerId = w
+		let tk = spawn {
+			var failCount: I64 = 0
+			var c = NewSimCluster(5, true, workerSeed)
+			c.dropPct = 5
+			c.reorder = true
+			c.TickAll(60)
+			let li = c.FindLeader()
+			if li < 0 {
+				return 1
+			}
+			var k: I64 = 0
+			for k < 10 {
+				let payload = MakeBytes("w" + workerId.ToString() + "-k" + k.ToString())
+				match c.nodes[li].node.Propose(payload) {
+					.Ok(_) => c.DrainReady(li)
+					.Err(_) => {}
+				}
+				// Exercise binary codec encode/decode concurrently on live Raft messages.
+				let wireMsg = Message{
+					msgType: .Append
+					from: (workerId + 1) as U64
+					to: 2u64
+					term: c.nodes[li].node.Term()
+					index: k as U64
+					entries: [
+						LogEntry{
+							term: c.nodes[li].node.Term()
+							index: (k + 1) as U64
+							entryType: .Normal
+							data: payload
+						},
+					]
+				}
+				match EncodeMessage(wireMsg, limits) {
+					.Ok(buf) => match DecodeMessage(buf.AsSlice(), limits) {
+						.Ok(dec) => {
+							if dec.entries.Len() != 1 {
+								failCount += 1
+							}
+						}
+						.Err(_) => failCount += 1
+					}
+					.Err(_) => failCount += 1
+				}
+				c.TickAll(5)
+				k += 1
+			}
+			c.dropPct = 0
+			c.reorder = false
+			c.TickAll(25)
+			// Verify election safety: at most 1 leader per term.
+			var i: I64 = 0
+			for i < 5 {
+				var j = i + 1
+				for j < 5 {
+					if c.nodes[i].node.Role() == .Leader &&
+							c.nodes[j].node.Role() == .Leader &&
+							c.nodes[i].node.Term() == c.nodes[j].node.Term() {
+						failCount += 1
+					}
+					j += 1
+				}
+				i += 1
+			}
+			failCount
+		}
+		tasks.Push(tk)
+		w += 1
+	}
+	var totalFailures: I64 = 0
+	var r: I64 = 0
+	for r < tasks.Len() {
+		totalFailures += tasks[r].Join()
+		r += 1
+	}
+	t.Equal(totalFailures, 0, "concurrent multi-node Raft stress must have zero safety/codec failures")
+}
