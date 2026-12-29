@@ -1,6 +1,17 @@
 # raft
 
+[English](README.md) | 简体中文
+
 纯 Lin、零依赖的 **Sans-IO Raft 共识状态机引擎**（遵循 Ongaro & Ousterhout Raft 论文）。
+
+## 安装
+
+```toml
+[dependencies]
+"lin-community/raft" = "0.1.0"
+```
+
+要求 Lin `>=0.22.0`。
 
 ## 核心特性
 

@@ -1,6 +1,17 @@
 # raft
 
+English | [简体中文](README.zh-CN.md)
+
 Pure-Lin, zero-dependency **Sans-IO Raft consensus state machine engine** implementing the Ongaro & Ousterhout Raft protocol.
+
+## Installation
+
+```toml
+[dependencies]
+"lin-community/raft" = "0.1.0"
+```
+
+Requires Lin `>=0.22.0`.
 
 ## Features
 
