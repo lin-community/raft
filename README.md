@@ -8,20 +8,33 @@ Pure-Lin, zero-dependency **Sans-IO Raft consensus state machine engine** implem
 
 ```toml
 [dependencies]
-"lin-community/raft" = "0.1.0"
+"lin-community/raft" = "0.1.2"
 ```
 
-Requires Lin `>=0.22.0`.
+Requires Lin `>=0.22.0-rc.1`.
 
 ## Features
 
 - **Sans-IO state machine** (`RaftNode`): drives ticks, incoming RPC messages, proposals, snapshots, and `Ready`/`Advance` persistence batches without coupling to any transport or runtime.
 - **PreVote & randomized election timeouts**: prevents partitioned nodes from disrupting healthy leaders; deterministic injectable `SplitMix64` PRNG.
-- **Log replication & fast conflict backtracking**: `ConflictTerm`/`ConflictIndex` jumps back whole terms on log divergence (§5.3) and enforces the current-term commit rule (§5.4.2).
+- **Log replication & fast conflict backtracking**: `ConflictTerm`/`ConflictIndex` jumps back whole terms on log divergence (§5.3) and enforces the current-term commit rule (§5.4.2), with `@NoGC` `MatchTerm`/`FindConflict`/`FindConflictByTerm`/`FindLastIndexOfTerm` and stack-allocated quorum sort in `TryCommit`.
 - **Log compaction & `InstallSnapshot`**: compacts applied entries into snapshots preserving voter sets and catches up lagging followers automatically.
 - **Single-server membership changes**: `ProposeAddNode` / `ProposeRemoveNode` with one-in-flight guard and automatic leader step-down when removed.
 - **Linearizable `ReadIndex`**: quorum heartbeat confirmation returning a safe read barrier in `Ready.readStates`.
-- **CRC32C binary RPC wire codec**: bounds-checked (`end - pos < N` overflow-safe subtraction checks) `core.mem.ReadUnaligned`/`WriteUnaligned` encoder/decoder with Castagnoli CRC32C frame integrity and configurable `RaftLimits` anti-DoS caps.
+- **Slicing-by-8 CRC32C binary RPC wire codec**: single-pass reserve+encode `EncodeMessageInto`, zero-pin `DecodeMessage`, zero-alloc `DecodeFrameHeader` & `VerifyFrameCrc32c`, Castagnoli Slicing-by-8 `RaftCrc32c` (`1.25 GB/s` pure Lin), overflow-safe subtraction bounds, and configurable `RaftLimits` anti-DoS caps.
+
+## Benchmarks (`0.1.1` → `0.1.2`, Apple M6 `aarch64-macos`, `Lin 0.22.0-rc.1`)
+
+Measured with `lin bench . --samples 5 --time 200ms`:
+
+| Benchmark | `0.1.1` Baseline | `0.1.2` | Throughput (`0.1.2`) | Allocs (`0.1.2`) | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `BenchSnapshotCodec64KB` | 601.6 us (10 allocs) | **101.7 us** | **615.6 MB/s** | 128.4 KB / 8 | **5.92×** |
+| `BenchCodecEncodeDecodeAppend16x256B` | 49.8 us (40 allocs) | **16.4 us** | **262.3 MB/s** | 9.8 KB / 37 | **3.04×** |
+| `BenchCodecEncodeDecodeHeartbeat` | 2.2 us (5 allocs) | **1.5 us** | **55.2 MB/s** | 240 B / 4 | **1.47×** |
+| `BenchCrc32c64KB` (Slicing-by-8) | — | **48.7 us** | **1.25 GB/s** | **0 B / 0** | pure `@NoGC` |
+| `BenchCodecDecodeFrameHeader` | — | **348.9 ns** | **240.6 MB/s** | **0 B / 0** | zero-alloc |
+| `BenchCodecEncodeIntoHeartbeat` | — | **366.1 ns** | **229.2 MB/s** | **0 B / 0** | zero-alloc |
 
 ## Verification
 

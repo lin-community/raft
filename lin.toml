@@ -1,6 +1,6 @@
 [package]
 name = "raft"
-version = "0.1.1"
+version = "0.1.2"
 lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Pure-Lin zero-dependency Sans-IO Raft consensus engine with PreVote, fast conflict backtracking, snapshots, single-server membership changes, ReadIndex, and CRC32C binary RPC codec."

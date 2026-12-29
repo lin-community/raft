@@ -165,3 +165,57 @@ fun BenchSnapshotCodec64KB(b: ^testing.Bench) {
 		}
 	}
 }
+
+@Bench
+fun BenchCrc32c64KB(b: ^testing.Bench) {
+	let data = MakeBenchBytes(65536)
+	let sl = data.AsSlice()
+	b.SetBytes(sl.Len())
+	b.Iter { => b.Keep(RaftCrc32c(sl)) }
+}
+
+@Bench
+fun BenchCodecDecodeFrameHeader(b: ^testing.Bench) {
+	let limits = RaftLimits.Default()
+	let msg = Message{
+		msgType: .Heartbeat
+		from: 1u64
+		to: 2u64
+		term: 7u64
+		commit: 1024u64
+	}
+	let wire = match EncodeMessage(msg, limits) {
+		.Ok(w) => w
+		.Err(_) => panic "encode failed"
+	}
+	let sl = wire.AsSlice()
+	b.SetBytes(sl.Len())
+	b.Iter { =>
+		match DecodeFrameHeader(sl, limits) {
+			.Ok(h) => b.Keep(h.commit)
+			.Err(_) => panic "header decode failed"
+		}
+	}
+}
+
+@Bench
+fun BenchCodecEncodeIntoHeartbeat(b: ^testing.Bench) {
+	let limits = RaftLimits.Default()
+	let msg = Message{
+		msgType: .Heartbeat
+		from: 1u64
+		to: 2u64
+		term: 7u64
+		commit: 1024u64
+	}
+	let dst = List[U8].WithCapacity(128)
+	_ = EncodeMessageInto(msg, dst, limits)
+	b.SetBytes(dst.Len())
+	b.Iter { =>
+		dst.Clear()
+		match EncodeMessageInto(msg, dst, limits) {
+			.Ok(_) => b.Keep(dst.Len())
+			.Err(_) => panic "encode failed"
+		}
+	}
+}

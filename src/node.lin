@@ -448,14 +448,18 @@ def RaftNode {
 	}
 
 	fun BroadcastHeartbeat(var self) {
-		let emptyCtx: List[U8] = []
-		let ctx = if self.pendingReads.Len() > 0 {
+		let hasRead = self.pendingReads.Len() > 0
+		let readCtx: List[U8] = if hasRead {
 			EncodeNodeIdPayload(self.pendingReads[0].id)
 		} else {
-			emptyCtx
+			[]
+		}
+		let nProg = self.progress.Len()
+		if nProg > 1 {
+			self.pendingMsgs.Reserve(nProg - 1)
 		}
 		var i: I64 = 0
-		for i < self.progress.Len() {
+		for i < nProg {
 			let p = self.progress[i]
 			if p.id != self.id {
 				let commitForPeer = if p.matchIdx < self.log.committed {
@@ -468,7 +472,7 @@ def RaftNode {
 					to: p.id
 					term: self.term
 					commit: commitForPeer
-					context: CloneU8List(ctx)
+					context: if hasRead { CloneU8List(readCtx) } else { [] }
 				})
 			}
 			i += 1
@@ -535,12 +539,41 @@ def RaftNode {
 	}
 
 	fun TryCommit(var self) -> Bool {
-		if self.voters.Len() == 0 {
+		let n = self.voters.Len()
+		if n == 0 {
 			return false
 		}
-		let matchVals = List[U64].WithCapacity(self.voters.Len())
+		let quorumIdx = self.Quorum() - 1
+		// Stack-allocated fast path for standard cluster sizes (<= 64 voters) — zero heap allocations.
+		if n <= 64 {
+			var vals = Array[U64, 64].Zero()
+			var i: I64 = 0
+			for i < n {
+				let vid = self.voters[i]
+				let pidx = self.FindProgressIdx(vid)
+				vals[i] = if pidx >= 0 {
+					self.progress[pidx].matchIdx
+				} else {
+					0u64
+				}
+				i += 1
+			}
+			i = 1
+			for i < n {
+				let key = vals[i]
+				var j = i - 1
+				for j >= 0 && vals[j] < key {
+					vals[j + 1] = vals[j]
+					j -= 1
+				}
+				vals[j + 1] = key
+				i += 1
+			}
+			return self.log.MaybeCommit(vals[quorumIdx], self.term)
+		}
+		let matchVals = List[U64].WithCapacity(n)
 		var i: I64 = 0
-		for i < self.voters.Len() {
+		for i < n {
 			let vid = self.voters[i]
 			let pidx = self.FindProgressIdx(vid)
 			if pidx >= 0 {
@@ -551,7 +584,6 @@ def RaftNode {
 			i += 1
 		}
 		SortU64Desc(matchVals)
-		let quorumIdx = self.Quorum() - 1
 		let majorityMatch = matchVals[quorumIdx]
 		self.log.MaybeCommit(majorityMatch, self.term)
 	}

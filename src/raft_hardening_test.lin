@@ -367,3 +367,85 @@ fun TestConcurrentMultiNodeRaceStress(t: ^testing.Test) {
 	}
 	t.Equal(totalFailures, 0, "concurrent multi-node Raft stress must have zero safety/codec failures")
 }
+
+@Test
+fun TestCrc32cSlicingBy8VectorsAndDecodeFrameHeader(t: ^testing.Test) {
+	// 1. RFC 3720 Castagnoli CRC32C golden check value: "123456789" -> 0xE3069283.
+	t.Equal(RaftCrc32c("123456789".Bytes()), 0xE3069283u32, "RFC 3720 CRC32C golden vector")
+	let emptyBytes: List[U8] = []
+	t.Equal(RaftCrc32c(emptyBytes.AsSlice()), 0x00000000u32, "empty slice CRC32C")
+
+	// 2. Verify Slicing-by-8 matches 1-byte reference across unaligned lengths 0..65 & 4096.
+	for n in [0, 1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 4096] {
+		let data = List[U8].WithCapacity(n)
+		var i: I64 = 0
+		for i < n {
+			data.Push((i * 73 + 19 & 0xFF) as U8)
+			i += 1
+		}
+		// Compute 1-byte reference from row 0 of CRC32C_SB8_TABLE.
+		var refCrc: U32 = 0xFFFFFFFFu32
+		i = 0
+		for i < n {
+			refCrc = CRC32C_SB8_TABLE[((refCrc ^ (data[i] as U32)) & 0xFFu32) as I64] ^ (refCrc >> 8u32)
+			i += 1
+		}
+		t.Equal(RaftCrc32c(data.AsSlice()), ~refCrc, "Slicing-by-8 mismatch at len=" + n.ToString())
+	}
+
+	// 3. DecodeFrameHeader & VerifyFrameCrc32c parity and bit-flip rejection.
+	let limits = RaftLimits.Default()
+	let msg = Message{
+		msgType: .Append
+		from: 1u64
+		to: 3u64
+		term: 9u64
+		logTerm: 8u64
+		index: 42u64
+		commit: 40u64
+		conflictTerm: 7u64
+		conflictIndex: 35u64
+		entries: [
+			LogEntry{
+				term: 9u64
+				index: 43u64
+				entryType: .Normal
+				data: MakeBytes("raft-entry-1")
+			},
+			LogEntry{
+				term: 9u64
+				index: 44u64
+				entryType: .Normal
+				data: MakeBytes("raft-entry-2")
+			},
+		]
+		context: MakeBytes("ctx-7")
+	}
+	let wire = t.AssertOk(EncodeMessage(msg, limits))
+	t.AssertOk(VerifyFrameCrc32c(wire.AsSlice(), limits))
+	let hdr = t.AssertOk(DecodeFrameHeader(wire.AsSlice(), limits))
+	t.Assert(hdr.msgType == .Append)
+	t.Equal(hdr.from, 1u64)
+	t.Equal(hdr.to, 3u64)
+	t.Equal(hdr.term, 9u64)
+	t.Equal(hdr.index, 42u64)
+	t.Equal(hdr.commit, 40u64)
+	t.Equal(hdr.contextLen, 5)
+	t.Equal(hdr.entryCount, 2)
+	t.Assert(!hdr.reject && !hdr.hasSnapshot)
+
+	// Flip 1 bit -> both VerifyFrameCrc32c and DecodeFrameHeader fail closed with InvalidCodec.
+	let bad = CloneU8List(wire)
+	bad[20] = bad[20] ^ 0x01u8
+	let errV = t.AssertErr(VerifyFrameCrc32c(bad.AsSlice(), limits))
+	t.Equal(errV.kind, RaftErrorKind.InvalidCodec)
+	let errH = t.AssertErr(DecodeFrameHeader(bad.AsSlice(), limits))
+	t.Equal(errH.kind, RaftErrorKind.InvalidCodec)
+
+	// 4. EncodeMessageInto atomicity: oversized frame leaves caller's prefix bytes untouched!
+	let tightLimits = RaftLimits{ maxFrameBytes: 64 }
+	let dst: List[U8] = [0xAAu8, 0xBBu8]
+	let errLim = t.AssertErr(EncodeMessageInto(msg, dst, tightLimits))
+	t.Equal(errLim.kind, RaftErrorKind.LimitExceeded)
+	t.Equal(dst.Len(), 2, "failed EncodeMessageInto must not leave partial bytes in dst")
+}

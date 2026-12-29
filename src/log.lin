@@ -58,25 +58,38 @@ def RaftLog {
 	}
 
 	/// Returns the term of `LastIndex()`.
+	@NoGC
 	pub fun LastTerm(self) -> U64 {
-		if self.entries.Len() == 0 {
+		let n = self.entries.Len()
+		if n == 0 {
 			return self.snapshotMeta.term
 		}
-		self.entries[self.entries.Len() - 1].term
+		self.entries[n - 1].term
 	}
 
 	/// Returns `true` iff `index` exists in the log (or matches the snapshot anchor) with `term`.
+	@Inline
+	@NoGC
 	pub fun MatchTerm(self, index: U64, term: U64) -> Bool {
-		match self.Term(index) {
-			.Ok(opt) => match opt {
-				.Some(t) => t == term
-				.None => false
-			}
-			.Err(_) => false
+		if index == 0u64 {
+			return term == 0u64
 		}
+		let snapIdx = self.snapshotMeta.index
+		if index < snapIdx {
+			return false
+		}
+		if index == snapIdx {
+			return self.snapshotMeta.term == term
+		}
+		let off = (index - snapIdx - 1u64) as I64
+		if off < 0 || off >= self.entries.Len() {
+			return false
+		}
+		self.entries[off].term == term
 	}
 
 	/// Raft §5.4.1 log freshness check: returns `true` if `(lastIdx, lastTerm)` is at least as up-to-date.
+	@NoGC
 	pub fun IsUpToDate(self, lastIdx: U64, lastTerm: U64) -> Bool {
 		let myTerm = self.LastTerm()
 		if lastTerm != myTerm {
@@ -156,6 +169,7 @@ def RaftLog {
 
 	/// Returns the index of the first entry in `incoming` whose term differs from the local log
 	/// (or `0` if every incoming entry already matches).
+	@NoGC
 	pub fun FindConflict(self, incoming: List[LogEntry]) -> U64 {
 		var i: I64 = 0
 		for i < incoming.Len() {
@@ -170,6 +184,7 @@ def RaftLog {
 
 	/// Fast conflict backtracking (Ongaro §5.3): given a mismatched `(index, term)`,
 	/// finds `(conflictTerm, conflictIndex)` to jump back an entire term at once.
+	@NoGC
 	pub fun FindConflictByTerm(self, index: U64, term: U64) -> struct(U64, U64) {
 		if index == 0u64 {
 			return .(0u64, 0u64)
@@ -178,55 +193,46 @@ def RaftLog {
 		if index > lastIdx {
 			return .(0u64, lastIdx + 1u64)
 		}
-		let firstIdx = self.FirstIndex()
+		let snapIdx = self.snapshotMeta.index
+		let firstIdx = snapIdx + 1u64
 		if index < firstIdx {
-			return .(self.snapshotMeta.term, self.snapshotMeta.index + 1u64)
+			return .(self.snapshotMeta.term, firstIdx)
 		}
-		let cTerm = match self.Term(index) {
-			.Ok(opt) => opt ?? 0u64
-			.Err(_) => return .(self.snapshotMeta.term, self.snapshotMeta.index + 1u64)
-		}
-		var cIdx = index
-		for cIdx > firstIdx {
-			let prevTerm = match self.Term(cIdx - 1u64) {
-				.Ok(opt) => opt ?? 0u64
-				.Err(_) => break
-			}
-			if prevTerm != cTerm {
-				break
-			}
-			cIdx -= 1u64
+		var off = (index - firstIdx) as I64
+		let cTerm = self.entries[off].term
+		for off > 0 && self.entries[off - 1].term == cTerm {
+			off -= 1
 		}
 		_ = term
-		.(cTerm, cIdx)
+		.(cTerm, firstIdx + off as U64)
 	}
 
 	/// Finds the last index with term `<= term` starting at `hintIndex` (used by leader on reject).
+	@NoGC
 	pub fun FindLastIndexOfTerm(self, term: U64, hintIndex: U64) -> U64 {
-		let firstIdx = self.FirstIndex()
-		var idx = if hintIndex < self.LastIndex() {
+		let snapIdx = self.snapshotMeta.index
+		let firstIdx = snapIdx + 1u64
+		let lastIdx = self.LastIndex()
+		let idx = if hintIndex < lastIdx {
 			hintIndex
 		} else {
-			self.LastIndex()
+			lastIdx
 		}
-		for idx >= firstIdx {
-			match self.Term(idx) {
-				.Ok(opt) => {
-					if let .Some(t) = opt {
-						if t == term {
-							return idx
-						}
-						if t < term {
-							return 0u64
-						}
-					}
+		if idx >= firstIdx {
+			var off = (idx - firstIdx) as I64
+			for off >= 0 {
+				let t = self.entries[off].term
+				if t == term {
+					return firstIdx + off as U64
 				}
-				.Err(_) => return 0u64
+				if t < term {
+					return 0u64
+				}
+				off -= 1
 			}
-			idx -= 1u64
 		}
-		if self.snapshotMeta.term == term && self.snapshotMeta.index > 0u64 {
-			return self.snapshotMeta.index
+		if self.snapshotMeta.term == term && snapIdx > 0u64 {
+			return snapIdx
 		}
 		0u64
 	}
@@ -307,6 +313,9 @@ def RaftLog {
 
 	/// Returns entries strictly after `stableIndex` that need durable persistence.
 	pub fun UnstableEntries(self) -> List[LogEntry] {
+		if self.stableIndex >= self.LastIndex() {
+			return []
+		}
 		let next = self.stableIndex + 1u64
 		let first = self.FirstIndex()
 		let startIdx = if next > first { next } else { first }
