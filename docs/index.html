@@ -1,0 +1,581 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>raft 0.1.5 · Pure-Lin Sans-IO Raft Consensus Engine for Lin Programming Language</title>
+  <meta name="description" content="raft 0.1.5 for the Lin Programming Language (Lin Lang): pure-Lin, zero-dependency, zero-FFI Sans-IO Raft consensus state machine with PreVote, fast conflict backtracking, InstallSnapshot log compaction, single-server membership changes, linearizable ReadIndex, and 1.25 GB/s @NoGC Slicing-by-8 CRC32C binary RPC codec.">
+  <link rel="canonical" href="https://lin-community.github.io/raft/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/raft/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/raft/zh/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/raft/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="llms.txt">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="raft · Lin Programming Language">
+  <meta property="og:title" content="raft 0.1.5 · Pure-Lin Sans-IO Raft Consensus Engine for Lin Lang">
+  <meta property="og:description" content="Zero-dependency, zero-FFI Sans-IO Raft consensus engine in pure Lin: PreVote, §5.3 conflict backtracking, InstallSnapshot, ReadIndex, and 1.25 GB/s @NoGC CRC32C wire codec.">
+  <meta property="og:url" content="https://lin-community.github.io/raft/">
+  <meta property="og:image" content="https://lin-community.github.io/raft/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:locale:alternate" content="zh_CN">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="raft 0.1.5 · Pure-Lin Sans-IO Raft Consensus Engine for Lin Programming Language">
+  <meta name="twitter:description" content="Pure-Lin Sans-IO Raft state machine with PreVote, ReadIndex, InstallSnapshot, deterministic SplitMix64 PRNG, and zero-alloc CRC32C frame codec.">
+  <meta name="twitter:image" content="https://lin-community.github.io/raft/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "raft",
+    "alternateName": "raft for Lin Programming Language",
+    "applicationCategory": "DeveloperApplication",
+    "operatingSystem": "Linux, macOS, WebAssembly",
+    "programmingLanguage": "Lin",
+    "license": "https://www.apache.org/licenses/LICENSE-2.0",
+    "softwareVersion": "0.1.5",
+    "codeRepository": "https://github.com/lin-community/raft",
+    "url": "https://lin-community.github.io/raft/",
+    "description": "Pure-Lin zero-dependency Sans-IO Raft consensus engine with PreVote, fast conflict backtracking, snapshots, single-server membership changes, ReadIndex, and CRC32C binary RPC codec."
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="assets/raft.svg">
+  <link rel="preload" href="assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      const params = new URLSearchParams(location.search);
+      const qTheme = params.get("theme");
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      if (qTheme === "light" || qTheme === "dark") theme = qTheme;
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 10a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H10a1 1 0 0 1-1-1ZM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></symbol>
+    <symbol id="i-lang" viewBox="0 0 24 24"><path d="M3 5h11M8 3v2m4 0C11 10 8 13 3 15m2-7c1 2.5 4 5 6.5 6M12 21l4.5-11 4.5 11m-7-4h5"/></symbol>
+    <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4m6-4v4M9 18v4m6-4v4M2 9h4m-4 6h4m12-6h4m-4 6h4"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 3 9 4v5q0 6-9 10-9-4-9-10V7Zm-4 9 3 3 5-6"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5Zm-9 9 9 5 9-5m-18 4 9 5 9-5"/></symbol>
+    <symbol id="i-git" viewBox="0 0 24 24"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="12" cy="18" r="3"/><path d="M8.5 7.5 12 15m3.5-7.5L12 15"/></symbol>
+    <symbol id="i-zap" viewBox="0 0 24 24"><path d="M13 2 4 14h7l-1 8 10-12h-7z"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+  </svg>
+
+  <a class="skip" href="#simulator">Skip to simulator</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top">
+        <img class="brand-logo" src="assets/raft.svg" width="30" height="30" alt="">
+        <span class="brand-word">raft</span>
+        <span class="brand-ver">v0.1.5</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="Primary">
+        <a href="#simulator">Simulator</a>
+        <a href="#protocol">Protocol</a>
+        <a href="#wire">Wire Codec</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="vs/etcd-raft-openraft-hashicorp/">Comparisons</a>
+        <a href="guides/consensus-snapshots-recovery/">Guide</a>
+        <a href="llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <a class="lang-btn" href="zh/" aria-label="Switch to Chinese">
+          <svg class="icon" aria-hidden="true"><use href="#i-lang"></use></svg>
+          <span>中文</span>
+        </a>
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle color theme">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <a class="icon-btn" href="https://github.com/lin-community/raft" target="_blank" rel="noopener noreferrer" aria-label="GitHub repository" title="GitHub">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/>
+          </svg>
+        </a>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Toggle menu" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon icon-menu" aria-hidden="true"><use href="#i-menu"></use></svg>
+          <svg class="icon icon-close" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero" aria-labelledby="heroTitle">
+      <div class="container hero-grid">
+        <div>
+          <div class="badge-row">
+            <span class="pill pill-accent">
+              <span class="pulse-dot" aria-hidden="true"></span>
+              <span>v0.1.5 &middot; Sans-IO &middot; Zero Deps &middot; Zero FFI</span>
+            </span>
+            <span class="pill">Lin &ge; 0.22.0 &middot; Apache-2.0</span>
+          </div>
+          <h1 id="heroTitle">Pure-Lin Sans-IO Raft consensus state machine.</h1>
+          <p class="hero-lead">
+            <strong>raft</strong> implements the Ongaro &amp; Ousterhout Raft consensus protocol for the <strong>Lin Programming Language</strong> with zero external dependencies and zero C/FFI. Drive <code>RaftNode</code> over any transport or storage engine via <code>Tick</code> / <code>Step</code> / <code>Ready</code> / <code>Advance</code>, backed by PreVote, &sect;5.3 fast conflict backtracking, <code>InstallSnapshot</code>, linearizable <code>ReadIndex</code>, and a <code>1.25 GB/s</code> <code>@NoGC</code> CRC32C binary wire codec.
+          </p>
+          <div class="hero-actions">
+            <a class="btn primary" href="#simulator">
+              <svg class="icon" aria-hidden="true"><use href="#i-git"></use></svg>
+              <span>Simulate Quorum &amp; Partitions</span>
+            </a>
+            <a class="btn secondary" href="guides/consensus-snapshots-recovery/">
+              <span>Sans-IO Driver Guide</span>
+              <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg>
+            </a>
+            <button class="cmd-chip" type="button" data-copy="lin add lin-community/raft">
+              <span>lin add lin-community/raft</span>
+              <span class="copied-tag" data-copy-label>Copy</span>
+            </button>
+          </div>
+          <div class="kpi-strip">
+            <div class="kpi-card">
+              <div class="kpi-val">1.25 GB/s</div>
+              <div class="kpi-lbl">@NoGC CRC32C (0 allocs)</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-val">353.2 ns</div>
+              <div class="kpi-lbl">DecodeFrameHeader (0 B)</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-val">462.6 MB/s</div>
+              <div class="kpi-lbl">64 KB Snapshot (4.44&times;)</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-val">2.4 &mu;s</div>
+              <div class="kpi-lbl">5-Node Heartbeat Broadcast</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="code-win">
+          <div class="code-head">
+            <div class="code-dots"><span></span><span></span><span></span></div>
+            <span>lin.toml + Sans-IO Ready Loop</span>
+            <button class="code-copy" type="button" data-copy="import raft
+
+let cfg = raft.RaftConfig{
+    id: 1u64
+    peers: [1u64, 2u64, 3u64]
+    electionTick: 10
+    heartbeatTick: 2
+    preVote: true
+}
+var node = try raft.RaftNode.New(cfg)
+node.Tick()
+
+if node.HasReady() {
+    let rd = node.Ready()
+    // Persist rd.hardState, rd.entries, rd.snapshot to WAL
+    // Encode rd.messages via EncodeMessageInto(...) and send
+    // Apply rd.committedEntries and release rd.readStates
+    node.Advance(rd)
+}">
+              <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <span data-copy-label>Copy</span>
+            </button>
+          </div>
+          <pre class="code-pre"><code># lin.toml
+[dependencies]
+"lin-community/raft" = "0.1.5"
+
+# Sans-IO consensus driver
+import raft
+
+let cfg = raft.RaftConfig{
+    id: 1u64
+    peers: [1u64, 2u64, 3u64]
+    electionTick: 10
+    heartbeatTick: 2
+    preVote: true
+}
+var node = try raft.RaftNode.New(cfg)
+node.Tick()
+
+if node.HasReady() {
+    let rd = node.Ready()
+    // 1. fsync rd.hardState, rd.entries, rd.snapshot
+    // 2. EncodeMessageInto(...) &amp; send rd.messages
+    // 3. Apply rd.committedEntries &amp; serve rd.readStates
+    node.Advance(rd)
+}</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="simulator" aria-labelledby="simTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">Interactive Protocol Proof Block</div>
+          <h2 id="simTitle">Raft Quorum, Partition &amp; Snapshot Simulator</h2>
+          <p>Explore how <code>raft 0.1.5</code> enforces quorum safety (<code>CalcQuorum</code>), prevents split-brain term inflation with <code>PreVote</code>, blocks stale-leader <code>ReadIndex</code>, and catches up lagging followers via <code>InstallSnapshot</code>.</p>
+        </div>
+
+        <div class="sim-grid">
+          <div class="panel">
+            <h3>1. Cluster Size &amp; Protocol Scenario</h3>
+            <div class="preset-row" role="group" aria-label="Cluster size">
+              <button class="preset-btn" type="button" data-cluster-size="3">3 Nodes</button>
+              <button class="preset-btn active" type="button" data-cluster-size="5">5 Nodes</button>
+              <button class="preset-btn" type="button" data-cluster-size="7">7 Nodes</button>
+            </div>
+            <div class="toggle-list">
+              <label class="toggle-item">
+                <input type="checkbox" id="optPreVote" checked>
+                <div>
+                  <strong><code>preVote: true</code> (Pre-Vote Phase)</strong>
+                  <span>Probes majority before incrementing term so isolated nodes never disrupt a healthy leader.</span>
+                </div>
+              </label>
+              <label class="toggle-item">
+                <input type="checkbox" id="optReadIndex" checked>
+                <div>
+                  <strong><code>RequestReadIndex</code> (Linearizable Reads)</strong>
+                  <span>Confirms leadership via quorum <code>HeartbeatResp</code> acks before emitting <code>Ready.readStates</code>.</span>
+                </div>
+              </label>
+              <label class="toggle-item">
+                <input type="checkbox" id="optPartition">
+                <div>
+                  <strong>Simulate Partition / Leader Kill</strong>
+                  <span>Isolates former Leader Node 1 in a 1-node minority while majority elects Node 2 at Term 4.</span>
+                </div>
+              </label>
+              <label class="toggle-item">
+                <input type="checkbox" id="optSnapshot">
+                <div>
+                  <strong><code>Compact()</code> + <code>InstallSnapshot</code></strong>
+                  <span>Compacts applied prefix; followers with <code>nextIdx &lt; FirstIndex()</code> catch up via <code>MessageType.Snapshot</code>.</span>
+                </div>
+              </label>
+            </div>
+
+            <div class="sim-metrics" aria-live="polite">
+              <div class="sim-metric">
+                <div class="sim-metric-val" id="simQuorumVal">3 / 5</div>
+                <div class="sim-metric-lbl">Quorum &lfloor;N/2&rfloor;+1</div>
+              </div>
+              <div class="sim-metric">
+                <div class="sim-metric-val" id="simFaultVal">2 nodes</div>
+                <div class="sim-metric-lbl">Fault Tolerance</div>
+              </div>
+              <div class="sim-metric">
+                <div class="sim-metric-val" id="simStateVal">Healthy &middot; Term 3</div>
+                <div class="sim-metric-lbl">Cluster State</div>
+              </div>
+            </div>
+
+            <div class="node-ring" id="raftNodeRing" aria-live="polite"></div>
+            <div class="posture-badges" id="raftSimBadges" aria-live="polite"></div>
+            <div class="sim-safety-note" id="raftSimSafety" aria-live="polite"></div>
+          </div>
+
+          <div class="code-win">
+            <div class="code-head">
+              <div class="code-dots"><span></span><span></span><span></span></div>
+              <span>Generated Lin raft 0.1.5 Driver</span>
+              <button class="code-copy" id="copyRaftSim" type="button" data-copy="">
+                <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+                <span data-copy-label>Copy Code</span>
+              </button>
+            </div>
+            <pre class="code-pre"><code id="raftSimCode"></code></pre>
+            <div class="code-head">
+              <span>Verified Lin 0.22.0 Benchmarks (aarch64-macos)</span>
+            </div>
+            <pre class="code-pre"><code id="raftSimBench"></code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section alt" id="protocol" aria-labelledby="protoTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">Consensus Protocol Matrix</div>
+          <h2 id="protoTitle">Complete Ongaro &amp; Ousterhout Core, Zero I/O Coupling</h2>
+          <p>Every consensus invariant is tested under a deterministic discrete-event network simulator with injectable <code>SplitMix64</code> PRNG seeds, packet drops, reordering, duplication, asymmetric partitions, and multi-leader crashes.</p>
+        </div>
+
+        <div class="card-grid">
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-cpu"></use></svg></div>
+            <h3>Sans-IO State Machine</h3>
+            <p><code>RaftNode</code> takes logical <code>Tick()</code> pulses and decoded <code>Step(msg)</code> RPCs, emitting atomic <code>Ready</code> batches (<code>hardState</code>, <code>entries</code>, <code>committedEntries</code>, <code>snapshot</code>, <code>messages</code>, <code>readStates</code>) finalized via <code>Advance(rd)</code>.</p>
+            <div class="card-meta">src/node.lin &middot; src/node_client.lin</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg></div>
+            <h3>PreVote &amp; Deterministic PRNG</h3>
+            <p><code>StartPreVote</code> probes majority log freshness before bumping <code>term</code>, preventing partitioned nodes from disrupting healthy leaders. Randomized timeouts use injectable <code>@NoGC</code> <code>SplitMix64Next</code> for reproducible fault tests.</p>
+            <div class="card-meta">src/types.lin &middot; Election Safety</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-zap"></use></svg></div>
+            <h3>Fast Conflict Backtracking (&sect;5.3)</h3>
+            <p>Followers report <code>ConflictTerm</code> and <code>ConflictIndex</code> via <code>@NoGC</code> <code>FindConflictByTerm</code>; leaders jump back entire terms using <code>FindLastIndexOfTerm</code> and enforce &sect;5.4.2 current-term commits with stack-allocated quorum sort (<code>&le;64</code> voters).</p>
+            <div class="card-meta">src/log.lin &middot; src/node_rpc.lin</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-layers"></use></svg></div>
+            <h3>Compaction &amp; InstallSnapshot</h3>
+            <p><code>Compact(index, stateData)</code> truncates applied log prefixes while preserving the active voter list in <code>SnapshotMeta</code>. Leaders automatically emit <code>MessageType.Snapshot</code> when a follower falls behind <code>FirstIndex()</code>.</p>
+            <div class="card-meta">RestoreState() &middot; Multi-wave catch-up</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-git"></use></svg></div>
+            <h3>Single-Server Membership</h3>
+            <p><code>ProposeAddNode(nodeId)</code> and <code>ProposeRemoveNode(nodeId)</code> encode 8-byte LE voter payloads with a strict one-in-flight guard (<code>pendingConfIndex &gt; committed</code>) and automatic leader step-down upon self-removal.</p>
+            <div class="card-meta">ConfChangeAdd &middot; ConfChangeRemove</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg></div>
+            <h3>Linearizable ReadIndex</h3>
+            <p><code>RequestReadIndex(ctx)</code> records <code>CommitIndex()</code> and broadcasts tagged heartbeats; once a majority of voters respond with <code>HeartbeatResp</code>, a safe <code>ReadState</code> barrier surfaces in <code>Ready.readStates</code> — rejecting isolated stale leaders.</p>
+            <div class="card-meta">No clock-drift lease assumptions</div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="wire" aria-labelledby="wireTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">Binary RPC Wire Codec &amp; Anti-DoS</div>
+          <h2 id="wireTitle">"LRFT" v1 Wire Frame &amp; Slicing-by-8 CRC32C</h2>
+          <p><code>src/codec.lin</code> provides a self-contained binary RPC framing codec with single-pass reserve+encode (<code>EncodeMessageInto</code>), zero-allocation header inspection (<code>DecodeFrameHeader</code> &amp; <code>VerifyFrameCrc32c</code>), overflow-safe subtraction bounds, and configurable <code>RaftLimits</code> anti-DoS caps.</p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Byte Offset</th>
+                <th>Field</th>
+                <th>Validation &amp; Limits</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>[0..4]</code></td>
+                <td>Magic <code>"LRFT"</code></td>
+                <td>Exact 4-byte match; rejects malformed/non-Raft frames with <code>.InvalidCodec</code>.</td>
+              </tr>
+              <tr>
+                <td><code>[4..8]</code></td>
+                <td>Version (<code>1u8</code>), <code>MessageType</code>, Flags, Reserved (<code>0u8</code>)</td>
+                <td>Strict enum &amp; flag bitmask check (bit 0 = <code>reject</code>, bit 1 = <code>hasSnapshot</code>); non-zero reserved rejected.</td>
+              </tr>
+              <tr>
+                <td><code>[8..12]</code></td>
+                <td><code>bodyLen</code> (<code>U32 LE</code>)</td>
+                <td>Must satisfy <code>64 &le; bodyLen</code> and exact frame size <code>12 + bodyLen + 4 == raw.Len() &le; maxFrameBytes</code>.</td>
+              </tr>
+              <tr>
+                <td><code>[12..76]</code></td>
+                <td>8 &times; <code>U64 LE</code> Fixed Header</td>
+                <td><code>from</code>, <code>to</code>, <code>term</code>, <code>logTerm</code>, <code>index</code>, <code>commit</code>, <code>conflictTerm</code>, <code>conflictIndex</code>.</td>
+              </tr>
+              <tr>
+                <td><code>[76..12+bodyLen]</code></td>
+                <td>Context, <code>LogEntry[]</code>, Optional <code>Snapshot</code></td>
+                <td>Checked against <code>maxReadContextBytes</code> (1 KiB), <code>maxEntriesPerMsg</code> (1024), <code>maxEntryBytes</code> (4 MiB), <code>maxClusterSize</code> (256), <code>maxSnapshotBytes</code> (64 MiB).</td>
+              </tr>
+              <tr>
+                <td><code>[12+bodyLen..+4]</code></td>
+                <td>Castagnoli CRC32C (<code>U32 LE</code>)</td>
+                <td>Computed over <code>[0..12+bodyLen)</code> using pure <code>@NoGC</code> Slicing-by-8 (<code>x86_64</code>/<code>aarch64</code>) or 4-byte fallback (<code>wasm32</code>).</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="section alt" id="benchmarks" aria-labelledby="benchTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">Measured Lin 0.22.0 Performance</div>
+          <h2 id="benchTitle">Benchmarks (<code>0.1.1</code> &rarr; <code>0.1.5</code>, Apple Silicon <code>aarch64-macos</code>)</h2>
+          <p>Measured directly from <code>src/raft_bench_test.lin</code> with <code>lin bench --opt speed --time 100ms --samples 3 .</code> on <code>Lin 0.22.0</code>.</p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Benchmark</th>
+                <th><code>0.1.1</code> Baseline</th>
+                <th><code>0.1.5</code> Time</th>
+                <th>Throughput (<code>0.1.5</code>)</th>
+                <th>Allocations (<code>0.1.5</code>)</th>
+                <th>Highlight</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>BenchSnapshotCodec64KB</code></td>
+                <td>601.6 &mu;s (10 allocs)</td>
+                <td><strong>135.4 &mu;s</strong></td>
+                <td><strong>462.6 MB/s</strong></td>
+                <td>128.4 KB / 8</td>
+                <td><strong>4.44&times;</strong> speedup</td>
+              </tr>
+              <tr>
+                <td><code>BenchCodecEncodeDecodeAppend16x256B</code></td>
+                <td>49.8 &mu;s (40 allocs)</td>
+                <td><strong>15.8 &mu;s</strong></td>
+                <td><strong>273.3 MB/s</strong></td>
+                <td>9.8 KB / 37</td>
+                <td><strong>3.15&times;</strong> speedup</td>
+              </tr>
+              <tr>
+                <td><code>BenchCodecEncodeDecodeHeartbeat</code></td>
+                <td>2.2 &mu;s (5 allocs)</td>
+                <td><strong>1.5 &mu;s</strong></td>
+                <td><strong>57.1 MB/s</strong></td>
+                <td>243 B / 4</td>
+                <td><strong>1.47&times;</strong> speedup</td>
+              </tr>
+              <tr>
+                <td><code>BenchLogAppendAndMatch1000</code></td>
+                <td>&mdash;</td>
+                <td><strong>282.5 &mu;s</strong></td>
+                <td>&mdash;</td>
+                <td>110.3 KB / 2004</td>
+                <td><code>@NoGC</code> match</td>
+              </tr>
+              <tr>
+                <td><code>BenchLeaderHeartbeatBroadcast5Nodes</code></td>
+                <td>&mdash;</td>
+                <td><strong>2.4 &mu;s</strong></td>
+                <td>&mdash;</td>
+                <td>1.3 KB / 16</td>
+                <td>Stack quorum</td>
+              </tr>
+              <tr>
+                <td><code>BenchCrc32c64KB</code> (Slicing-by-8)</td>
+                <td>&mdash;</td>
+                <td><strong>49.0 &mu;s</strong></td>
+                <td><strong>1.25 GB/s</strong></td>
+                <td><strong>0 B / 0</strong></td>
+                <td>Pure <code>@NoGC</code></td>
+              </tr>
+              <tr>
+                <td><code>BenchCodecDecodeFrameHeader</code></td>
+                <td>&mdash;</td>
+                <td><strong>353.2 ns</strong></td>
+                <td><strong>237.6 MB/s</strong></td>
+                <td><strong>0 B / 0</strong></td>
+                <td>Zero-alloc</td>
+              </tr>
+              <tr>
+                <td><code>BenchCodecEncodeIntoHeartbeat</code></td>
+                <td>&mdash;</td>
+                <td><strong>407.2 ns</strong></td>
+                <td><strong>206.1 MB/s</strong></td>
+                <td><strong>0 B / 0</strong></td>
+                <td>Zero-alloc</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="callout">
+          <strong>Honest Scope Notes:</strong> <code>raft</code> is intentionally a pure Sans-IO state machine library: it does not bundle TCP/UDP networking, WAL disk persistence, or an async runtime — your host loop must <code>fsync</code> <code>Ready.hardState</code>, <code>Ready.entries</code>, and <code>Ready.snapshot</code> before sending <code>Ready.messages</code>. Membership changes are single-server-at-a-time (no joint consensus or non-voting learners yet); linearizable reads use quorum heartbeats (<code>ReadIndex</code>) rather than wall-clock leader leases; <code>InstallSnapshot</code> sends bounded single-frame snapshots (default cap 64 MiB); and hot codec paths (<code>RaftCrc32c</code>, <code>EncodeMessageInto</code>) use explicit bounds-checked <code>fixed</code> + <code>unsafe</code> pointer operations while remaining 100% zero-FFI pure Lin.
+        </div>
+      </div>
+    </section>
+
+    <section class="section" aria-labelledby="deepTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">Deep Dives</div>
+          <h2 id="deepTitle">Ecosystem Comparisons &amp; Hands-On Engineering Guide</h2>
+        </div>
+        <div class="link-cards">
+          <a class="link-card" href="vs/etcd-raft-openraft-hashicorp/">
+            <div>
+              <h3>raft vs etcd/raft vs openraft vs hashicorp/raft</h3>
+              <p>An honest technical comparison across Sans-IO architecture, wire codec framing, PreVote/ReadIndex/membership tradeoffs, language runtimes, and operational maturity.</p>
+            </div>
+            <span class="link-card-cta">Read Comparison <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></span>
+          </a>
+          <a class="link-card" href="guides/consensus-snapshots-recovery/">
+            <div>
+              <h3>Consensus Loop, Snapshots &amp; Partition Recovery Guide</h3>
+              <p>Step-by-step Lin code for wiring <code>RaftNode</code> ticks, durable <code>Ready</code> persistence, <code>EncodeMessageInto</code>/<code>DecodeMessage</code>, <code>InstallSnapshot</code>, <code>ReadIndex</code>, and restart recovery via <code>RestoreState</code>.</p>
+            </div>
+            <span class="link-card-cta">Read Guide <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></span>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-col">
+          <h4>raft &middot; Lin Programming Language</h4>
+          <p>Pure-Lin zero-dependency Sans-IO Raft consensus state machine engine (v0.1.5, Apache-2.0). Verified with deterministic fault-injection suites and Slicing-by-8 CRC32C wire framing.</p>
+        </div>
+        <div class="footer-col">
+          <h4>Documentation</h4>
+          <ul>
+            <li><a href="zh/">简体中文官网</a></li>
+            <li><a href="vs/etcd-raft-openraft-hashicorp/">vs etcd/raft &middot; openraft &middot; hashicorp/raft</a></li>
+            <li><a href="guides/consensus-snapshots-recovery/">Consensus &amp; Recovery Guide</a></li>
+            <li><a href="llms.txt">llms.txt (AI Index)</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>Lin Forest Ecosystem</h4>
+          <ul>
+            <li><a href="https://lin-community.github.io/grove/" target="_blank" rel="noopener noreferrer">Grove &middot; Pure-Lin Kit</a></li>
+            <li><a href="https://lin-community.github.io/arbor/" target="_blank" rel="noopener noreferrer">Arbor &middot; Web Framework</a></li>
+            <li><a href="https://lin-community.github.io/acorn/" target="_blank" rel="noopener noreferrer">Acorn &middot; Encrypted Archiver</a></li>
+            <li><a href="https://github.com/lin-community/kv" target="_blank" rel="noopener noreferrer">kv &middot; Embedded KV Store</a></li>
+            <li><a href="https://github.com/lin-community/lindb" target="_blank" rel="noopener noreferrer">lindb &middot; Pure-Lin Database</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>Repositories</h4>
+          <ul>
+            <li><a href="https://github.com/lin-community/raft" target="_blank" rel="noopener noreferrer">lin-community/raft</a></li>
+            <li><a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">linlang-dev/lin</a></li>
+            <li><a href="https://github.com/lin-community/awesome-lin" target="_blank" rel="noopener noreferrer">lin-community/awesome-lin</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>raft v0.1.5 &middot; Apache-2.0 License &middot; Lin Programming Language</span>
+        <span>Self-hosted Inter Variable font &middot; Zero external CDN</span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="index.js" defer></script>
+</body>
+</html>

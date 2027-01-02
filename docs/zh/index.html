@@ -1,0 +1,582 @@
+<!doctype html>
+<html lang="zh-CN" data-base="../" data-default-lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>raft 0.1.5 · 面向 Lin 编程语言的纯 Lin Sans-IO Raft 共识状态机引擎</title>
+  <meta name="description" content="面向 Lin 编程语言（Lin Lang / Lin Programming Language）的纯 Lin 零依赖零 FFI Sans-IO Raft 共识状态机引擎：支持 PreVote、§5.3 快速冲突回退、InstallSnapshot 快照压缩与安装、单节点成员变更、线性一致 ReadIndex 与 1.25 GB/s @NoGC Slicing-by-8 CRC32C 二进制 RPC 编解码器。">
+  <link rel="canonical" href="https://lin-community.github.io/raft/zh/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/raft/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/raft/zh/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/raft/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../llms.txt">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="raft · Lin 编程语言">
+  <meta property="og:title" content="raft 0.1.5 · 面向 Lin 编程语言的纯 Lin Sans-IO Raft 共识引擎">
+  <meta property="og:description" content="纯 Lin、零依赖、零 FFI 的 Sans-IO Raft 状态机：PreVote、快速冲突回退、快照压缩与安装、ReadIndex 与 1.25 GB/s @NoGC CRC32C 二进制 RPC 编解码。">
+  <meta property="og:url" content="https://lin-community.github.io/raft/zh/">
+  <meta property="og:image" content="https://lin-community.github.io/raft/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:locale:alternate" content="en_US">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="raft 0.1.5 · 面向 Lin 编程语言的纯 Lin Sans-IO Raft 共识引擎">
+  <meta name="twitter:description" content="纯 Lin Sans-IO Raft 状态机：支持 PreVote、ReadIndex、InstallSnapshot、SplitMix64 确定性随机与零分配 CRC32C 帧头校验。">
+  <meta name="twitter:image" content="https://lin-community.github.io/raft/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "raft",
+    "alternateName": "raft for Lin Programming Language",
+    "inLanguage": "zh-CN",
+    "applicationCategory": "DeveloperApplication",
+    "operatingSystem": "Linux, macOS, WebAssembly",
+    "programmingLanguage": "Lin",
+    "license": "https://www.apache.org/licenses/LICENSE-2.0",
+    "softwareVersion": "0.1.5",
+    "codeRepository": "https://github.com/lin-community/raft",
+    "url": "https://lin-community.github.io/raft/zh/",
+    "description": "纯 Lin 零依赖 Sans-IO Raft 共识状态机引擎，支持 PreVote、快速冲突回退、快照压缩与安装、单节点成员变更、线性一致 ReadIndex 与 CRC32C 二进制 RPC 编解码。"
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../assets/raft.svg">
+  <link rel="preload" href="../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      const params = new URLSearchParams(location.search);
+      const qTheme = params.get("theme");
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      if (qTheme === "light" || qTheme === "dark") theme = qTheme;
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 10a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H10a1 1 0 0 1-1-1ZM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></symbol>
+    <symbol id="i-lang" viewBox="0 0 24 24"><path d="M3 5h11M8 3v2m4 0C11 10 8 13 3 15m2-7c1 2.5 4 5 6.5 6M12 21l4.5-11 4.5 11m-7-4h5"/></symbol>
+    <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4m6-4v4M9 18v4m6-4v4M2 9h4m-4 6h4m12-6h4m-4 6h4"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 3 9 4v5q0 6-9 10-9-4-9-10V7Zm-4 9 3 3 5-6"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5Zm-9 9 9 5 9-5m-18 4 9 5 9-5"/></symbol>
+    <symbol id="i-git" viewBox="0 0 24 24"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="12" cy="18" r="3"/><path d="M8.5 7.5 12 15m3.5-7.5L12 15"/></symbol>
+    <symbol id="i-zap" viewBox="0 0 24 24"><path d="M13 2 4 14h7l-1 8 10-12h-7z"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+  </svg>
+
+  <a class="skip" href="#simulator">跳至模拟器</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top">
+        <img class="brand-logo" src="../assets/raft.svg" width="30" height="30" alt="">
+        <span class="brand-word">raft</span>
+        <span class="brand-ver">v0.1.5</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="主导航">
+        <a href="#simulator">共识模拟</a>
+        <a href="#protocol">协议矩阵</a>
+        <a href="#wire">二进制帧</a>
+        <a href="#benchmarks">实测基准</a>
+        <a href="../vs/etcd-raft-openraft-hashicorp/">生态对比</a>
+        <a href="../guides/consensus-snapshots-recovery/">实战指南</a>
+        <a href="../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <a class="lang-btn" href="../" aria-label="Switch to English">
+          <svg class="icon" aria-hidden="true"><use href="#i-lang"></use></svg>
+          <span>EN</span>
+        </a>
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="切换明暗主题">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <a class="icon-btn" href="https://github.com/lin-community/raft" target="_blank" rel="noopener noreferrer" aria-label="GitHub 仓库" title="GitHub">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/>
+          </svg>
+        </a>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="展开菜单" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon icon-menu" aria-hidden="true"><use href="#i-menu"></use></svg>
+          <svg class="icon icon-close" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero" aria-labelledby="heroTitle">
+      <div class="container hero-grid">
+        <div>
+          <div class="badge-row">
+            <span class="pill pill-accent">
+              <span class="pulse-dot" aria-hidden="true"></span>
+              <span>v0.1.5 &middot; Sans-IO &middot; 零依赖 &middot; 零 FFI</span>
+            </span>
+            <span class="pill">Lin &ge; 0.22.0 &middot; Apache-2.0</span>
+          </div>
+          <h1 id="heroTitle">纯 Lin 零依赖的 Sans-IO Raft 共识状态机。</h1>
+          <p class="hero-lead">
+            <strong>raft</strong> 面向 <strong>Lin 编程语言（Lin Programming Language）</strong> 完整实现 Ongaro &amp; Ousterhout Raft 共识协议，与网络、磁盘及运行时完全解耦。通过 <code>Tick</code> / <code>Step</code> / <code>Ready</code> / <code>Advance</code> 驱动 <code>RaftNode</code>，内置 PreVote、&sect;5.3 快速冲突回退、<code>InstallSnapshot</code> 快照追赶、线性一致 <code>ReadIndex</code> 以及 <code>1.25 GB/s</code> 纯 Lin <code>@NoGC</code> CRC32C 二进制编解码器。
+          </p>
+          <div class="hero-actions">
+            <a class="btn primary" href="#simulator">
+              <svg class="icon" aria-hidden="true"><use href="#i-git"></use></svg>
+              <span>运行法定人数与分区模拟</span>
+            </a>
+            <a class="btn secondary" href="../guides/consensus-snapshots-recovery/">
+              <span>Sans-IO 接入指南</span>
+              <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg>
+            </a>
+            <button class="cmd-chip" type="button" data-copy="lin add lin-community/raft">
+              <span>lin add lin-community/raft</span>
+              <span class="copied-tag" data-copy-label>复制</span>
+            </button>
+          </div>
+          <div class="kpi-strip">
+            <div class="kpi-card">
+              <div class="kpi-val">1.25 GB/s</div>
+              <div class="kpi-lbl">@NoGC CRC32C（0 分配）</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-val">353.2 ns</div>
+              <div class="kpi-lbl">零分配帧头解码</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-val">462.6 MB/s</div>
+              <div class="kpi-lbl">64 KB 快照编解码（4.44&times;）</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-val">2.4 &mu;s</div>
+              <div class="kpi-lbl">5 节点心跳广播</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="code-win">
+          <div class="code-head">
+            <div class="code-dots"><span></span><span></span><span></span></div>
+            <span>lin.toml 与 Sans-IO 驱动循环</span>
+            <button class="code-copy" type="button" data-copy="import raft
+
+let cfg = raft.RaftConfig{
+    id: 1u64
+    peers: [1u64, 2u64, 3u64]
+    electionTick: 10
+    heartbeatTick: 2
+    preVote: true
+}
+var node = try raft.RaftNode.New(cfg)
+node.Tick()
+
+if node.HasReady() {
+    let rd = node.Ready()
+    // 1. 持久化 rd.hardState、rd.entries、rd.snapshot
+    // 2. 通过 EncodeMessageInto(...) 发送 rd.messages
+    // 3. 应用 rd.committedEntries 并响应 rd.readStates
+    node.Advance(rd)
+}">
+              <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <span data-copy-label>复制</span>
+            </button>
+          </div>
+          <pre class="code-pre"><code># lin.toml
+[dependencies]
+"lin-community/raft" = "0.1.5"
+
+# Sans-IO 共识驱动循环
+import raft
+
+let cfg = raft.RaftConfig{
+    id: 1u64
+    peers: [1u64, 2u64, 3u64]
+    electionTick: 10
+    heartbeatTick: 2
+    preVote: true
+}
+var node = try raft.RaftNode.New(cfg)
+node.Tick()
+
+if node.HasReady() {
+    let rd = node.Ready()
+    // 1. fsync 落盘 rd.hardState / rd.entries / rd.snapshot
+    // 2. EncodeMessageInto(...) 编码并发送 rd.messages
+    // 3. 应用 rd.committedEntries 并释放 rd.readStates
+    node.Advance(rd)
+}</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="simulator" aria-labelledby="simTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">交互式共识证明台</div>
+          <h2 id="simTitle">Raft 法定人数、网络分区与快照压缩模拟器</h2>
+          <p>切换集群规模与故障开关，直观观察 <code>raft 0.1.5</code> 的多数派计算（<code>CalcQuorum</code>）、<code>PreVote</code> 防任期膨胀、隔离旧 Leader 的 <code>ReadIndex</code> 拦截以及 <code>InstallSnapshot</code> 追赶行为，并一键复制真实 Lin 代码。</p>
+        </div>
+
+        <div class="sim-grid">
+          <div class="panel">
+            <h3>1. 选择集群规模与协议场景</h3>
+            <div class="preset-row" role="group" aria-label="集群规模">
+              <button class="preset-btn" type="button" data-cluster-size="3">3 节点</button>
+              <button class="preset-btn active" type="button" data-cluster-size="5">5 节点</button>
+              <button class="preset-btn" type="button" data-cluster-size="7">7 节点</button>
+            </div>
+            <div class="toggle-list">
+              <label class="toggle-item">
+                <input type="checkbox" id="optPreVote" checked>
+                <div>
+                  <strong><code>preVote: true</code>（预投票阶段）</strong>
+                  <span>隔离节点在获得多数派认可前不推高任期，避免网络愈合时扰乱健康 Leader。</span>
+                </div>
+              </label>
+              <label class="toggle-item">
+                <input type="checkbox" id="optReadIndex" checked>
+                <div>
+                  <strong><code>RequestReadIndex</code>（线性一致读）</strong>
+                  <span>经多数派 <code>HeartbeatResp</code> 确认后返回 <code>Ready.readStates</code> 读屏障，隔离旧主自动拦截。</span>
+                </div>
+              </label>
+              <label class="toggle-item">
+                <input type="checkbox" id="optPartition">
+                <div>
+                  <strong>模拟脑裂分区 / 原 Leader 隔离</strong>
+                  <span>原 Leader 节点 1 落入 1 节点少数派，多数派在 Term 4 选举节点 2 继续提交。</span>
+                </div>
+              </label>
+              <label class="toggle-item">
+                <input type="checkbox" id="optSnapshot">
+                <div>
+                  <strong><code>Compact()</code> + <code>InstallSnapshot</code></strong>
+                  <span>压缩已应用日志前缀；当落后 Follower 的 <code>nextIdx &lt; FirstIndex()</code> 时自动下发快照。</span>
+                </div>
+              </label>
+            </div>
+
+            <div class="sim-metrics" aria-live="polite">
+              <div class="sim-metric">
+                <div class="sim-metric-val" id="simQuorumVal">3 / 5</div>
+                <div class="sim-metric-lbl">法定人数 &lfloor;N/2&rfloor;+1</div>
+              </div>
+              <div class="sim-metric">
+                <div class="sim-metric-val" id="simFaultVal">容忍 2 节点故障</div>
+                <div class="sim-metric-lbl">最大容错数</div>
+              </div>
+              <div class="sim-metric">
+                <div class="sim-metric-val" id="simStateVal">全员健康 &middot; Term 3</div>
+                <div class="sim-metric-lbl">当前集群状态</div>
+              </div>
+            </div>
+
+            <div class="node-ring" id="raftNodeRing" aria-live="polite"></div>
+            <div class="posture-badges" id="raftSimBadges" aria-live="polite"></div>
+            <div class="sim-safety-note" id="raftSimSafety" aria-live="polite"></div>
+          </div>
+
+          <div class="code-win">
+            <div class="code-head">
+              <div class="code-dots"><span></span><span></span><span></span></div>
+              <span>生成的 Lin raft 0.1.5 驱动代码</span>
+              <button class="code-copy" id="copyRaftSim" type="button" data-copy="">
+                <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+                <span data-copy-label>复制代码</span>
+              </button>
+            </div>
+            <pre class="code-pre"><code id="raftSimCode"></code></pre>
+            <div class="code-head">
+              <span>Lin 0.22.0 实测性能指标（aarch64-macos）</span>
+            </div>
+            <pre class="code-pre"><code id="raftSimBench"></code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section alt" id="protocol" aria-labelledby="protoTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">共识协议能力矩阵</div>
+          <h2 id="protoTitle">完整 Raft 论文语义，彻底零 I/O 耦合</h2>
+          <p>内置确定性离散事件网络模拟器（<code>src/raft_test.lin</code>、<code>src/raft_hardening_test.lin</code>、<code>src/raft_partition_test.lin</code>、<code>src/s_grade_fault_test.lin</code>），使用可注入种子的 <code>SplitMix64</code> 覆盖丢包、乱序、重复、非对称脑裂与连续多 Leader 崩溃恢复。</p>
+        </div>
+
+        <div class="card-grid">
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-cpu"></use></svg></div>
+            <h3>Sans-IO 状态机</h3>
+            <p><code>RaftNode</code> 接收逻辑时钟 <code>Tick()</code> 与外部解码消息 <code>Step(msg)</code>，聚合输出 <code>Ready</code> 批次（<code>hardState</code>、<code>entries</code>、<code>committedEntries</code>、<code>snapshot</code>、<code>messages</code>、<code>readStates</code>），由宿主落盘并调用 <code>Advance(rd)</code>。</p>
+            <div class="card-meta">src/node.lin &middot; src/node_client.lin</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg></div>
+            <h3>PreVote 与确定性 PRNG</h3>
+            <p><code>StartPreVote</code> 在推高 <code>term</code> 前先向集群探测日志新鲜度，避免孤立节点破坏健康主节点；随机选举超时由可注入种子的 <code>@NoGC</code> <code>SplitMix64Next</code> 生成，故障复现 100% 确定。</p>
+            <div class="card-meta">src/types.lin &middot; 选举安全不变量</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-zap"></use></svg></div>
+            <h3>快速冲突回退（&sect;5.3）</h3>
+            <p>Follower 通过 <code>@NoGC</code> <code>FindConflictByTerm</code> 返回 <code>ConflictTerm</code>/<code>ConflictIndex</code>，Leader 借助 <code>FindLastIndexOfTerm</code> 整任期跳跃回退，并以 &le;64 节点栈上多数派排序执行 &sect;5.4.2 当前任期提交规则。</p>
+            <div class="card-meta">src/log.lin &middot; src/node_rpc.lin</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-layers"></use></svg></div>
+            <h3>日志压缩与 InstallSnapshot</h3>
+            <p><code>Compact(index, stateData)</code> 裁剪已应用日志并在 <code>SnapshotMeta</code> 中保留投票成员集合；当 Follower 落后于 <code>FirstIndex()</code> 时自动触发 <code>MessageType.Snapshot</code> 追赶。</p>
+            <div class="card-meta">RestoreState() &middot; 多波快照追齐</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-git"></use></svg></div>
+            <h3>单节点成员变更</h3>
+            <p><code>ProposeAddNode</code> 与 <code>ProposeRemoveNode</code> 携带 8 字节小端节点 ID，内置单变更在途保护（<code>pendingConfIndex &gt; committed</code>），且 Leader 被移除出投票集后自动退位为 Follower。</p>
+            <div class="card-meta">ConfChangeAdd &middot; ConfChangeRemove</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg></div>
+            <h3>线性一致 ReadIndex</h3>
+            <p><code>RequestReadIndex(ctx)</code> 记录当前提交位点并广播带上下文的心跳；待多数派返回 <code>HeartbeatResp</code> 后在 <code>Ready.readStates</code> 释放安全读屏障，不依赖物理时钟租约假设。</p>
+            <div class="card-meta">抗时钟漂移 &middot; 隔离旧主拦截</div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="wire" aria-labelledby="wireTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">二进制 RPC 编解码与防 DoS 边界</div>
+          <h2 id="wireTitle">"LRFT" v1 二进制帧与 Slicing-by-8 CRC32C</h2>
+          <p><code>src/codec.lin</code> 内置完整二进制协议帧：单次预分配与编码 <code>EncodeMessageInto</code>、零分配帧头解析 <code>DecodeFrameHeader</code> 与校验 <code>VerifyFrameCrc32c</code>、无溢出减法边界校验及可配置 <code>RaftLimits</code> 防 DoS 上限。</p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>字节区间</th>
+                <th>字段说明</th>
+                <th>安全校验与上限</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>[0..4]</code></td>
+                <td>魔数 <code>"LRFT"</code></td>
+                <td>严格匹配 4 字节魔数，非法报文直接返回 <code>.InvalidCodec</code>。</td>
+              </tr>
+              <tr>
+                <td><code>[4..8]</code></td>
+                <td>版本（<code>1u8</code>）、<code>MessageType</code>、标志位、保留字节（<code>0u8</code>）</td>
+                <td>校验枚举值与标志位掩码（bit 0 = <code>reject</code>，bit 1 = <code>hasSnapshot</code>），非零保留位直接拒绝。</td>
+              </tr>
+              <tr>
+                <td><code>[8..12]</code></td>
+                <td><code>bodyLen</code>（<code>U32 LE</code>）</td>
+                <td>要求 <code>bodyLen &ge; 64</code> 且 <code>12 + bodyLen + 4 == raw.Len() &le; maxFrameBytes</code>，拒绝尾随脏字节。</td>
+              </tr>
+              <tr>
+                <td><code>[12..76]</code></td>
+                <td>8 &times; <code>U64 LE</code> 固定头</td>
+                <td>依次存放 <code>from</code>、<code>to</code>、<code>term</code>、<code>logTerm</code>、<code>index</code>、<code>commit</code>、<code>conflictTerm</code>、<code>conflictIndex</code>。</td>
+              </tr>
+              <tr>
+                <td><code>[76..12+bodyLen]</code></td>
+                <td>Context、<code>LogEntry[]</code>、可选 <code>Snapshot</code></td>
+                <td>受 <code>maxReadContextBytes</code>（1 KiB）、<code>maxEntriesPerMsg</code>（1024）、<code>maxEntryBytes</code>（4 MiB）、<code>maxClusterSize</code>（256）、<code>maxSnapshotBytes</code>（64 MiB）约束。</td>
+              </tr>
+              <tr>
+                <td><code>[12+bodyLen..+4]</code></td>
+                <td>Castagnoli CRC32C（<code>U32 LE</code>）</td>
+                <td>覆盖 <code>[0..12+bodyLen)</code>；<code>x86_64</code>/<code>aarch64</code> 走纯 Lin <code>@NoGC</code> Slicing-by-8，<code>wasm32</code> 自动走 4 字节回退路径。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="section alt" id="benchmarks" aria-labelledby="benchTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">Lin 0.22.0 实测数据</div>
+          <h2 id="benchTitle">基准测试（<code>0.1.1</code> &rarr; <code>0.1.5</code>，Apple Silicon <code>aarch64-macos</code>）</h2>
+          <p>测试命令：<code>lin bench --opt speed --time 100ms --samples 3 .</code>（源码见 <code>src/raft_bench_test.lin</code>）。</p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>基准项</th>
+                <th><code>0.1.1</code> 基线</th>
+                <th><code>0.1.5</code> 耗时</th>
+                <th>吞吐（<code>0.1.5</code>）</th>
+                <th>分配（<code>0.1.5</code>）</th>
+                <th>加速比 / 特性</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>BenchSnapshotCodec64KB</code></td>
+                <td>601.6 &mu;s（10 allocs）</td>
+                <td><strong>135.4 &mu;s</strong></td>
+                <td><strong>462.6 MB/s</strong></td>
+                <td>128.4 KB / 8</td>
+                <td><strong>4.44&times;</strong></td>
+              </tr>
+              <tr>
+                <td><code>BenchCodecEncodeDecodeAppend16x256B</code></td>
+                <td>49.8 &mu;s（40 allocs）</td>
+                <td><strong>15.8 &mu;s</strong></td>
+                <td><strong>273.3 MB/s</strong></td>
+                <td>9.8 KB / 37</td>
+                <td><strong>3.15&times;</strong></td>
+              </tr>
+              <tr>
+                <td><code>BenchCodecEncodeDecodeHeartbeat</code></td>
+                <td>2.2 &mu;s（5 allocs）</td>
+                <td><strong>1.5 &mu;s</strong></td>
+                <td><strong>57.1 MB/s</strong></td>
+                <td>243 B / 4</td>
+                <td><strong>1.47&times;</strong></td>
+              </tr>
+              <tr>
+                <td><code>BenchLogAppendAndMatch1000</code></td>
+                <td>&mdash;</td>
+                <td><strong>282.5 &mu;s</strong></td>
+                <td>&mdash;</td>
+                <td>110.3 KB / 2004</td>
+                <td><code>@NoGC</code> 匹配</td>
+              </tr>
+              <tr>
+                <td><code>BenchLeaderHeartbeatBroadcast5Nodes</code></td>
+                <td>&mdash;</td>
+                <td><strong>2.4 &mu;s</strong></td>
+                <td>&mdash;</td>
+                <td>1.3 KB / 16</td>
+                <td>栈上多数派</td>
+              </tr>
+              <tr>
+                <td><code>BenchCrc32c64KB</code>（Slicing-by-8）</td>
+                <td>&mdash;</td>
+                <td><strong>49.0 &mu;s</strong></td>
+                <td><strong>1.25 GB/s</strong></td>
+                <td><strong>0 B / 0</strong></td>
+                <td>纯 <code>@NoGC</code></td>
+              </tr>
+              <tr>
+                <td><code>BenchCodecDecodeFrameHeader</code></td>
+                <td>&mdash;</td>
+                <td><strong>353.2 ns</strong></td>
+                <td><strong>237.6 MB/s</strong></td>
+                <td><strong>0 B / 0</strong></td>
+                <td>零分配</td>
+              </tr>
+              <tr>
+                <td><code>BenchCodecEncodeIntoHeartbeat</code></td>
+                <td>&mdash;</td>
+                <td><strong>407.2 ns</strong></td>
+                <td><strong>206.1 MB/s</strong></td>
+                <td><strong>0 B / 0</strong></td>
+                <td>零分配</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="callout">
+          <strong>诚实边界说明：</strong><code>raft</code> 定位为纯 Sans-IO 状态机库，不内置 TCP/UDP 传输、WAL 磁盘引擎或异步事件循环；宿主程序必须先将 <code>Ready.hardState</code>、<code>Ready.entries</code> 与 <code>Ready.snapshot</code> 持久落盘（<code>fsync</code>）再发出 <code>Ready.messages</code>。当前成员变更为单节点渐进式（暂未内置 Joint Consensus 或只读 Learner 角色）；线性一致读采用多数派心跳 <code>ReadIndex</code> 而非物理时钟租约；<code>InstallSnapshot</code> 以单帧快照受 <code>maxSnapshotBytes</code>（默认 64 MiB）约束而非分块流式传输；热路径编解码（<code>RaftCrc32c</code>、<code>EncodeMessageInto</code>）在零 FFI 纯 Lin 内使用了带边界 <code>// SAFETY:</code> 不变量的 <code>fixed</code> + <code>unsafe</code> 指针读写。
+        </div>
+      </div>
+    </section>
+
+    <section class="section" aria-labelledby="deepTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">深度阅读</div>
+          <h2 id="deepTitle">跨生态对比评测与 Sans-IO 工程实战</h2>
+        </div>
+        <div class="link-cards">
+          <a class="link-card" href="../vs/etcd-raft-openraft-hashicorp/">
+            <div>
+              <h3>raft 对比 etcd/raft、openraft 与 hashicorp/raft</h3>
+              <p>从 Sans-IO 解耦程度、内置 CRC32C 二进制协议帧、成员变更模型、线性一致读策略与生态成熟度给出客观选型分析（英文深度页）。</p>
+            </div>
+            <span class="link-card-cta">阅读对比评测 <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></span>
+          </a>
+          <a class="link-card" href="../guides/consensus-snapshots-recovery/">
+            <div>
+              <h3>共识驱动循环、快照压缩与分区恢复实战</h3>
+              <p>结合真实 <code>raft 0.1.5</code> API 演示 <code>Tick/Step/Ready/Advance</code> 落盘顺序、<code>InstallSnapshot</code> 追赶、<code>ReadIndex</code> 读屏障与重启恢复（英文实战页）。</p>
+            </div>
+            <span class="link-card-cta">阅读实战指南 <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></span>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-col">
+          <h4>raft &middot; Lin 编程语言</h4>
+          <p>纯 Lin 零依赖 Sans-IO Raft 共识状态机引擎（v0.1.5，Apache-2.0）。内置确定性故障测试套件与 Slicing-by-8 CRC32C 二进制 RPC 编解码。</p>
+        </div>
+        <div class="footer-col">
+          <h4>文档入口</h4>
+          <ul>
+            <li><a href="../">English Site</a></li>
+            <li><a href="../vs/etcd-raft-openraft-hashicorp/">vs etcd/raft &middot; openraft &middot; hashicorp/raft</a></li>
+            <li><a href="../guides/consensus-snapshots-recovery/">共识循环与恢复指南</a></li>
+            <li><a href="../llms.txt">llms.txt（AI 索引）</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>Lin 森林生态</h4>
+          <ul>
+            <li><a href="https://lin-community.github.io/grove/" target="_blank" rel="noopener noreferrer">Grove &middot; 纯 Lin 标准扩展套件</a></li>
+            <li><a href="https://lin-community.github.io/arbor/" target="_blank" rel="noopener noreferrer">Arbor &middot; 全栈 Web 框架</a></li>
+            <li><a href="https://lin-community.github.io/acorn/" target="_blank" rel="noopener noreferrer">Acorn &middot; 加密自愈归档器</a></li>
+            <li><a href="https://github.com/lin-community/kv" target="_blank" rel="noopener noreferrer">kv &middot; 嵌入式键值存储</a></li>
+            <li><a href="https://github.com/lin-community/lindb" target="_blank" rel="noopener noreferrer">lindb &middot; 纯 Lin 数据库</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>源码仓库</h4>
+          <ul>
+            <li><a href="https://github.com/lin-community/raft" target="_blank" rel="noopener noreferrer">lin-community/raft</a></li>
+            <li><a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">linlang-dev/lin</a></li>
+            <li><a href="https://github.com/lin-community/awesome-lin" target="_blank" rel="noopener noreferrer">lin-community/awesome-lin</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>raft v0.1.5 &middot; Apache-2.0 协议 &middot; Lin 编程语言</span>
+        <span>本地自托管 Inter Variable 字体 &middot; 零外部 CDN</span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../index.js" defer></script>
+</body>
+</html>

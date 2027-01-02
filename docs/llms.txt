@@ -1,0 +1,68 @@
+# raft (Lin Programming Language)
+
+> Pure-Lin, zero-dependency, zero-FFI Sans-IO Raft consensus state machine engine implementing the Ongaro & Ousterhout Raft protocol.
+
+- Package: `lin-community/raft`
+- Version: `0.1.5`
+- Minimum Lin: `>=0.22.0`
+- License: `Apache-2.0`
+- Repository: https://github.com/lin-community/raft
+- Website: https://lin-community.github.io/raft/
+- Chinese Website: https://lin-community.github.io/raft/zh/
+
+## Installation
+
+```toml
+[dependencies]
+"lin-community/raft" = "0.1.5"
+```
+
+## Core Architecture (Sans-IO)
+
+`RaftNode` decouples consensus logic completely from networking, timers, and disk I/O. The host runtime drives ticks (`Tick`), inbound RPC delivery (`Step`), proposals (`Propose` / `ProposeAddNode` / `ProposeRemoveNode`), linearizable read barriers (`RequestReadIndex`), log compaction (`Compact`), and persistence/outbound flushing (`HasReady` -> `Ready` -> persist `hardState`/`entries`/`snapshot` -> apply `committedEntries` -> send `messages` -> serve `readStates` -> `Advance`).
+
+## Key Public APIs
+
+- Entry & Version: `VERSION` (`"0.1.5"`), `Version() -> String`
+- Configuration & Limits: `RaftConfig` (`id`, `peers`, `electionTick=10`, `heartbeatTick=2`, `preVote=true`, `maxEntriesPerAppend=64`, `rngSeed`, `limits`), `RaftLimits` (`maxEntriesPerMsg=1024`, `maxEntryBytes=4194304`, `maxSnapshotBytes=67108864`, `maxLogEntries=1000000`, `maxClusterSize=256`, `maxFrameBytes=67108864`, `maxReadContextBytes=1024`)
+- Node Lifecycle: `RaftNode.New(cfg)`, `RestoreState(hs, snap, entries)`, `Tick()`, `Campaign()`, `Step(msg)`, `HasReady()`, `Ready()`, `Advance(rd)`
+- Client & Cluster Ops: `Propose(data)`, `ProposeAddNode(nodeId)`, `ProposeRemoveNode(nodeId)`, `RequestReadIndex(ctx)`, `Compact(index, stateData)`
+- Node Queries (`@NoGC`): `Id()`, `Role()`, `Term()`, `LeaderId()`, `CommitIndex()`, `AppliedIndex()`, `LastIndex()`, `Quorum()`, `CurrentHardState()`, plus `Voters()` and `SnapshotData()`
+- Types: `Role` (`.Follower`, `.Candidate`, `.Leader`), `MessageType` (`PreVote`, `PreVoteResp`, `Vote`, `VoteResp`, `Append`, `AppendResp`, `Heartbeat`, `HeartbeatResp`, `Snapshot`, `SnapshotResp`, `ReadIndex`, `ReadIndexResp`), `EntryType` (`.Normal`, `.ConfChangeAdd`, `.ConfChangeRemove`), `LogEntry`, `SnapshotMeta`, `Snapshot`, `HardState`, `Message`, `ReadState`, `Ready`, `RaftError`, `RaftErrorKind`
+- Log Helpers (`RaftLog`): `MatchTerm` (`@NoGC`), `IsUpToDate` (`@NoGC`), `FindConflict` (`@NoGC`), `FindConflictByTerm` (`@NoGC`), `FindLastIndexOfTerm` (`@NoGC`), `MaybeAppend`, `MaybeCommit`, `TruncateAndAppend`, `Compact`, `Restore`
+- Wire Codec (`"LRFT"` v1, 12B header + 64B fixed body + payload + 4B CRC32C LE): `RaftCrc32c` (`@NoGC` Slicing-by-8 Castagnoli `0x82F63B78`), `VerifyFrameCrc32c` (zero-alloc), `DecodeFrameHeader` (zero-alloc), `EncodeMessage`, `EncodeMessageInto` (single-pass reserve+encode), `DecodeMessage` (overflow-safe subtraction bounds)
+- Utilities (`@NoGC`): `SplitMix64Next`, `NextElectionTimeout`, `CalcQuorum`, `EncodeNodeIdPayload`, `DecodeNodeIdPayload`
+
+## Protocol Guarantees & Safety Invariants
+
+- PreVote prevents partitioned nodes from bumping cluster terms and disrupting healthy leaders.
+- Current-term commit rule (§5.4.2): leader appends a noop entry on election and only advances `committed` when `Term(majorityMatch) == currentTerm`.
+- Fast conflict backtracking (§5.3): followers return `(conflictTerm, conflictIndex)` so leaders jump back whole terms per round-trip.
+- Stack-allocated quorum sort in `TryCommit` for clusters `<= 64` voters (zero heap allocation).
+- Single-server membership changes (`ProposeAddNode` / `ProposeRemoveNode`) enforce one conf change in flight (`pendingConfIndex > committed`) and auto step-down if the leader removes itself.
+- Linearizable `ReadIndex` confirms leadership via quorum heartbeats before emitting `ReadState` in `Ready.readStates`; stale partitioned leaders cannot satisfy `ReadIndex`.
+
+## Verified Benchmarks (`0.1.5`, `aarch64-macos`, `Lin 0.22.0`)
+
+Measured with `lin bench --opt speed --time 100ms --samples 3 .`:
+- `BenchCrc32c64KB` (Slicing-by-8): `49.0 us`, `1.25 GB/s`, `0 B / 0 allocs` (pure `@NoGC`)
+- `BenchCodecDecodeFrameHeader`: `353.2 ns`, `237.6 MB/s`, `0 B / 0 allocs` (zero-alloc)
+- `BenchCodecEncodeIntoHeartbeat`: `407.2 ns`, `206.1 MB/s`, `0 B / 0 allocs` (zero-alloc)
+- `BenchSnapshotCodec64KB`: `135.4 us` (vs `601.6 us` in `0.1.1`, `4.44x`), `462.6 MB/s`, `128.4 KB / 8 allocs`
+- `BenchCodecEncodeDecodeAppend16x256B`: `15.8 us` (vs `49.8 us` in `0.1.1`, `3.15x`), `273.3 MB/s`, `9.8 KB / 37 allocs`
+- `BenchCodecEncodeDecodeHeartbeat`: `1.5 us` (vs `2.2 us` in `0.1.1`, `1.47x`), `57.1 MB/s`, `243 B / 4 allocs`
+- `BenchLeaderHeartbeatBroadcast5Nodes`: `2.4 us`, `1.3 KB / 16 allocs` (stack quorum)
+- `BenchLogAppendAndMatch1000`: `282.5 us`, `110.3 KB / 2004 allocs` (`@NoGC` match)
+
+## Honest Scope & Limitations
+
+- Pure Sans-IO library: does NOT bundle TCP/UDP networking, WAL disk storage, or async event loops; the host application must persist `Ready.hardState`, `Ready.entries`, and `Ready.snapshot` durably (`fsync`) before transmitting `Ready.messages`.
+- Membership changes are single-server-at-a-time (`ConfChangeAdd` / `ConfChangeRemove`), not joint consensus (`C_old,new`) or non-voting learners.
+- Linearizable reads use quorum-heartbeat `ReadIndex` rather than wall-clock leader leases.
+- `InstallSnapshot` transfers snapshots as a single `Snapshot` RPC bounded by `RaftLimits.maxSnapshotBytes` (default 64 MiB), not multi-chunk streaming.
+- Hot codec paths (`RaftCrc32c`, `EncodeMessageInto`) use explicit `fixed` + `unsafe` pointer writes with bounds-checked `// SAFETY:` invariants while remaining 100% zero-FFI pure Lin.
+
+## Further Reading
+
+- Comparison: https://lin-community.github.io/raft/vs/etcd-raft-openraft-hashicorp/
+- Guide: https://lin-community.github.io/raft/guides/consensus-snapshots-recovery/

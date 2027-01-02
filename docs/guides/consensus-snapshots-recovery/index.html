@@ -1,0 +1,289 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Consensus Loop, Snapshots &amp; Recovery Guide · raft 0.1.5 for Lin Programming Language</title>
+  <meta name="description" content="Hands-on engineering guide for wiring raft 0.1.5 in the Lin Programming Language: Sans-IO Tick/Step/Ready/Advance persistence ordering, CRC32C RPC framing, Compact() and InstallSnapshot catch-up, linearizable ReadIndex, and partition/crash recovery with RestoreState().">
+  <link rel="canonical" href="https://lin-community.github.io/raft/guides/consensus-snapshots-recovery/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/raft/guides/consensus-snapshots-recovery/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/raft/guides/consensus-snapshots-recovery/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../../llms.txt">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="raft · Lin Programming Language">
+  <meta property="og:title" content="Consensus Loop, Snapshots &amp; Recovery Guide — raft 0.1.5">
+  <meta property="og:description" content="Wire RaftNode Tick/Step/Ready/Advance, persist HardState and entries safely, encode CRC32C frames, compact logs with InstallSnapshot, and recover from partitions.">
+  <meta property="og:url" content="https://lin-community.github.io/raft/guides/consensus-snapshots-recovery/">
+  <meta property="og:image" content="https://lin-community.github.io/raft/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Consensus Loop, Snapshots &amp; Recovery Guide · Lin Programming Language">
+  <meta name="twitter:description" content="Step-by-step Sans-IO RaftNode driver, CRC32C framing, InstallSnapshot, ReadIndex, and crash recovery in Lin.">
+  <meta name="twitter:image" content="https://lin-community.github.io/raft/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "Consensus Loop, Snapshots & Recovery Guide — raft 0.1.5",
+    "description": "Hands-on guide for wiring the Sans-IO RaftNode tick/step/ready loop, CRC32C RPC codec, InstallSnapshot compaction, linearizable ReadIndex, and crash/partition recovery in the Lin Programming Language.",
+    "url": "https://lin-community.github.io/raft/guides/consensus-snapshots-recovery/",
+    "about": {
+      "@type": "SoftwareApplication",
+      "name": "raft",
+      "softwareVersion": "0.1.5",
+      "programmingLanguage": "Lin",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "codeRepository": "https://github.com/lin-community/raft",
+      "url": "https://lin-community.github.io/raft/"
+    }
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../../assets/raft.svg">
+  <link rel="preload" href="../../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../../index.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../../">
+        <img class="brand-logo" src="../../assets/raft.svg" width="30" height="30" alt="">
+        <span class="brand-word">raft</span>
+        <span class="brand-ver">v0.1.5</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="Primary">
+        <a href="../../">Home</a>
+        <a href="../../zh/">中文</a>
+        <a href="../../vs/etcd-raft-openraft-hashicorp/">Comparisons</a>
+        <a href="../../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle theme">
+          <svg class="icon icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></svg>
+          <svg class="icon icon-sun" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="subpage-main">
+    <div class="container">
+      <article class="subpage-article">
+        <div class="subpage-crumb">
+          <a href="../../">raft</a>
+          <span>/</span>
+          <span>Guides</span>
+        </div>
+
+        <h1>Consensus Loop, Snapshots &amp; Partition Recovery</h1>
+        <p class="subpage-lead">
+          Because <strong>raft 0.1.5</strong> for the <strong>Lin Programming Language</strong> is strictly Sans-IO, your host application owns the timer, socket transport, and write-ahead log (WAL). This guide shows the exact durability ordering and real API calls required to run a crash-safe cluster.
+        </p>
+
+        <h2>1. Configure and Boot a <code>RaftNode</code></h2>
+        <p>Add <code>"lin-community/raft" = "0.1.5"</code> to <code>lin.toml</code> (requires Lin <code>&ge;0.22.0</code>). Every node validates its <code>RaftConfig</code> and <code>RaftLimits</code> upfront: <code>id</code> and peer IDs must be non-zero, <code>peers</code> must contain <code>id</code>, and <code>electionTick &gt; heartbeatTick &gt; 0</code>. Leave <code>preVote: true</code> enabled to guard against partitioned nodes bumping terms:</p>
+        <div class="code-win">
+          <div class="code-head">
+            <span>Initialize RaftNode</span>
+            <button class="code-copy" type="button" data-copy="import raft
+
+let limits = raft.RaftLimits.Default()
+let cfg = raft.RaftConfig{
+    id: 1u64
+    peers: [1u64, 2u64, 3u64]
+    electionTick: 10
+    heartbeatTick: 2
+    preVote: true
+    maxEntriesPerAppend: 64
+    rngSeed: 0x9e3779b97f4a7c15u64
+    limits: limits
+}
+var node = try raft.RaftNode.New(cfg)"><span data-copy-label>Copy</span></button>
+          </div>
+          <pre class="code-pre"><code>import raft
+
+let limits = raft.RaftLimits.Default()
+let cfg = raft.RaftConfig{
+    id: 1u64
+    peers: [1u64, 2u64, 3u64]
+    electionTick: 10
+    heartbeatTick: 2
+    preVote: true
+    maxEntriesPerAppend: 64
+    rngSeed: 0x9e3779b97f4a7c15u64
+    limits: limits
+}
+var node = try raft.RaftNode.New(cfg)</code></pre>
+        </div>
+
+        <h2>2. Drive <code>Tick</code> / <code>Step</code> and Persist <code>Ready</code> in Strict Order</h2>
+        <p>Call <code>node.Tick()</code> on a steady cadence (for example, every 50&ndash;100 ms) and pass every validated inbound RPC into <code>node.Step(msg)</code>. Whenever <code>node.HasReady()</code> returns <code>true</code>, drain <code>let rd = node.Ready()</code> and follow the Raft durability rule:</p>
+        <ol>
+          <li><strong>Persist first (<code>fsync</code>)</strong>: Write <code>rd.snapshot</code> (if present), append <code>rd.entries</code>, and save <code>rd.hardState</code> (<code>term</code>, <code>vote</code>, <code>commit</code>) whenever <code>rd.hasHardState</code> is <code>true</code>. Never send <code>VoteResp</code> or <code>AppendResp</code> before durable persistence finishes.</li>
+          <li><strong>Send outbound RPCs</strong>: Encode each message in <code>rd.messages</code> with <code>EncodeMessageInto(msg, buf, limits)</code> (reusing a scratch buffer avoids per-heartbeat heap allocations — <code>407.2 ns</code> zero-alloc on <code>Lin 0.22.0</code>) and transmit to <code>msg.to</code>.</li>
+          <li><strong>Apply committed entries &amp; release reads</strong>: Apply every <code>.Normal</code> entry in <code>rd.committedEntries</code> to your state machine in order, then release any waiting readers whose <code>ReadState.index &le; appliedIndex</code>.</li>
+          <li><strong>Finalize with <code>Advance(rd)</code></strong>: Call <code>node.Advance(rd)</code> so <code>RaftNode</code> advances <code>stableIndex</code>, <code>applied</code>, and applies committed <code>.ConfChangeAdd</code> / <code>.ConfChangeRemove</code> entries idempotently.</li>
+        </ol>
+        <div class="code-win">
+          <div class="code-head">
+            <span>Sans-IO Ready &amp; Wire Framing Loop</span>
+            <button class="code-copy" type="button" data-copy="var txBuf = List[U8].WithCapacity(4096)
+
+if node.HasReady() {
+    let rd = node.Ready()
+
+    // Step 1: Durably persist snapshot, unstable entries, and HardState
+    if let .Some(snap) = rd.snapshot {
+        // Save snap.meta + snap.data and replace state machine state
+    }
+    if rd.entries.Len() > 0 {
+        // Append rd.entries to WAL
+    }
+    if rd.hasHardState {
+        // Save rd.hardState (term, vote, commit) and fsync WAL
+    }
+
+    // Step 2: Frame and send outbound messages with CRC32C protection
+    var mi: I64 = 0
+    for mi < rd.messages.Len() {
+        txBuf.Clear()
+        try raft.EncodeMessageInto(rd.messages[mi], txBuf, cfg.limits)
+        // transport.Send(rd.messages[mi].to, txBuf.AsSlice())
+        mi += 1
+    }
+
+    // Step 3: Apply committed Normal entries and release ReadStates
+    var ci: I64 = 0
+    for ci < rd.committedEntries.Len() {
+        let e = rd.committedEntries[ci]
+        if e.entryType == .Normal && e.data.Len() > 0 {
+            // stateMachine.Apply(e.index, e.data)
+        }
+        ci += 1
+    }
+
+    // Step 4: Advance cursors &amp; apply committed membership changes
+    node.Advance(rd)
+}"><span data-copy-label>Copy</span></button>
+          </div>
+          <pre class="code-pre"><code>var txBuf = List[U8].WithCapacity(4096)
+
+if node.HasReady() {
+    let rd = node.Ready()
+
+    // Step 1: Durably persist snapshot, unstable entries, and HardState
+    if let .Some(snap) = rd.snapshot {
+        // Save snap.meta + snap.data and replace state machine state
+    }
+    if rd.entries.Len() > 0 {
+        // Append rd.entries to WAL
+    }
+    if rd.hasHardState {
+        // Save rd.hardState (term, vote, commit) and fsync WAL
+    }
+
+    // Step 2: Frame and send outbound messages with CRC32C protection
+    var mi: I64 = 0
+    for mi < rd.messages.Len() {
+        txBuf.Clear()
+        try raft.EncodeMessageInto(rd.messages[mi], txBuf, cfg.limits)
+        // transport.Send(rd.messages[mi].to, txBuf.AsSlice())
+        mi += 1
+    }
+
+    // Step 3: Apply committed Normal entries and release ReadStates
+    var ci: I64 = 0
+    for ci < rd.committedEntries.Len() {
+        let e = rd.committedEntries[ci]
+        if e.entryType == .Normal && e.data.Len() > 0 {
+            // stateMachine.Apply(e.index, e.data)
+        }
+        ci += 1
+    }
+
+    // Step 4: Advance cursors &amp; apply committed membership changes
+    node.Advance(rd)
+}</code></pre>
+        </div>
+
+        <h2>3. Inbound Frame Verification &amp; Fast Routing</h2>
+        <p>Before deserializing full entry lists or snapshot payloads on the receive side, you can inspect <code>from</code>, <code>to</code>, <code>term</code>, <code>msgType</code>, and CRC32C integrity with zero heap allocations via <code>DecodeFrameHeader(raw, limits)</code> (<code>353.2 ns</code>), then decode into a full <code>Message</code> with <code>DecodeMessage(raw, limits)</code> and feed <code>node.Step(msg)</code>:</p>
+        <div class="code-win">
+          <div class="code-head">
+            <span>Zero-Alloc Header Peek + Step</span>
+            <button class="code-copy" type="button" data-copy="let hdr = try raft.DecodeFrameHeader(rawFrame, cfg.limits)
+if hdr.to == node.Id() {
+    let msg = try raft.DecodeMessage(rawFrame, cfg.limits)
+    try node.Step(msg)
+}"><span data-copy-label>Copy</span></button>
+          </div>
+          <pre class="code-pre"><code>let hdr = try raft.DecodeFrameHeader(rawFrame, cfg.limits)
+if hdr.to == node.Id() {
+    let msg = try raft.DecodeMessage(rawFrame, cfg.limits)
+    try node.Step(msg)
+}</code></pre>
+        </div>
+
+        <h2>4. Log Compaction &amp; Automatic <code>InstallSnapshot</code> Catch-Up</h2>
+        <p>Once your state machine has applied entries up to <code>appliedIdx</code> and serialized a point-in-time snapshot byte slice <code>stateBytes</code>, call <code>node.Compact(appliedIdx, stateBytes)</code>. <code>RaftNode</code> preserves the active voter set in <code>SnapshotMeta</code> and trims the in-memory log prefix. If a lagging or newly rejoined follower needs an index below <code>FirstIndex()</code>, the leader automatically dispatches a <code>MessageType.Snapshot</code> RPC — no manual retry logic required in your host loop:</p>
+        <div class="code-win">
+          <div class="code-head">
+            <span>Compact Applied Log &amp; Recover After Restart</span>
+            <button class="code-copy" type="button" data-copy="// Compact applied log prefix (index must be &lt;= node.AppliedIndex())
+try node.Compact(node.AppliedIndex(), serializedStateBytes)
+
+// After process crash / restart: restore HardState, latest Snapshot, and tail entries
+var recovered = try raft.RaftNode.New(cfg)
+try recovered.RestoreState(savedHardState, savedSnapshotOpt, savedTailEntries)"><span data-copy-label>Copy</span></button>
+          </div>
+          <pre class="code-pre"><code>// Compact applied log prefix (index must be &lt;= node.AppliedIndex())
+try node.Compact(node.AppliedIndex(), serializedStateBytes)
+
+// After process crash / restart: restore HardState, latest Snapshot, and tail entries
+var recovered = try raft.RaftNode.New(cfg)
+try recovered.RestoreState(savedHardState, savedSnapshotOpt, savedTailEntries)</code></pre>
+        </div>
+
+        <h2>5. Linearizable <code>ReadIndex</code> &amp; Partition / Leader-Kill Recovery</h2>
+        <p>Never serve strongly consistent reads from local leader memory alone — an isolated stale leader still believes it is leader until it observes a higher term. Instead, call <code>node.RequestReadIndex(reqCtx)</code>:</p>
+        <ul>
+          <li>On a healthy leader, <code>RequestReadIndex</code> snapshots <code>CommitIndex()</code> and broadcasts heartbeats carrying the read barrier ID. Once a majority of voters acknowledge via <code>HeartbeatResp</code>, <code>Ready.readStates</code> yields <code>ReadState{ index, requestCtx }</code>. Wait until <code>node.AppliedIndex() &ge; rs.index</code>, then read your local state machine.</li>
+          <li>On a partitioned stale leader, heartbeats never reach a majority, so <code>Ready.readStates</code> never fires. When the partition heals and the new leader sends a higher-term <code>Append</code> or <code>Heartbeat</code>, the stale leader immediately calls <code>BecomeFollower</code>, clears <code>pendingReads</code>, and catches up via &sect;5.3 fast conflict backtracking (<code>ConflictTerm</code>/<code>ConflictIndex</code>) or <code>InstallSnapshot</code>.</li>
+          <li>For dynamic scaling, call <code>ProposeAddNode(newId)</code> or <code>ProposeRemoveNode(oldId)</code> one change at a time (<code>raft</code> returns <code>.Unavailable</code> if another membership change is already in flight).</li>
+        </ul>
+
+        <div class="callout">
+          <strong>Recovery Checklist:</strong> Always reject WAL truncation below <code>SnapshotMeta.index</code>, keep <code>RaftLimits.maxSnapshotBytes</code> aligned with your maximum serialized state size, and run deterministic partition tests with varied <code>rngSeed</code> values whenever you customize your host transport or storage layer.
+        </div>
+
+        <p style="margin-top:26px;">
+          <a class="btn primary" href="../../vs/etcd-raft-openraft-hashicorp/">Compare raft vs etcd/raft, openraft &amp; hashicorp/raft</a>
+          <a class="btn secondary" href="../../" style="margin-left:8px;">Back to raft Home</a>
+        </p>
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-bottom" style="margin-top:0;border-top:0;padding-top:0;">
+        <span>raft v0.1.5 &middot; Apache-2.0 License &middot; Lin Programming Language</span>
+        <span><a href="../../">Home</a> &middot; <a href="../../zh/">中文</a> &middot; <a href="../../vs/etcd-raft-openraft-hashicorp/">Comparisons</a> &middot; <a href="../../llms.txt">llms.txt</a></span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../../index.js" defer></script>
+</body>
+</html>

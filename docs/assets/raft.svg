@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="raftBg" x1="8" y1="6" x2="58" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0891b2"/>
+      <stop offset="100%" stop-color="#0284c7"/>
+    </linearGradient>
+    <linearGradient id="raftAccent" x1="16" y1="14" x2="48" y2="50" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#67e8f9"/>
+      <stop offset="100%" stop-color="#2dd4bf"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="#06141d"/>
+  <rect x="5" y="5" width="54" height="54" rx="13" stroke="url(#raftBg)" stroke-width="2"/>
+  <path d="M32 17L19 41H45L32 17Z" stroke="url(#raftAccent)" stroke-width="2.6" stroke-linejoin="round" stroke-opacity="0.88"/>
+  <path d="M22 46H42" stroke="#22d3ee" stroke-width="2.4" stroke-linecap="round"/>
+  <path d="M26 51H38" stroke="#0d9488" stroke-width="2.4" stroke-linecap="round"/>
+  <circle cx="32" cy="17" r="5.5" fill="#22d3ee"/>
+  <circle cx="32" cy="17" r="2.2" fill="#06141d"/>
+  <circle cx="19" cy="41" r="4.8" fill="#0891b2" stroke="#67e8f9" stroke-width="1.6"/>
+  <circle cx="45" cy="41" r="4.8" fill="#0891b2" stroke="#67e8f9" stroke-width="1.6"/>
+</svg>

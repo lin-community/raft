@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>raft vs etcd/raft vs openraft vs hashicorp/raft · Lin Programming Language</title>
+  <meta name="description" content="Honest technical comparison of raft 0.1.5 for the Lin Programming Language against etcd/raft (Go), openraft (Rust), and hashicorp/raft (Go): Sans-IO boundaries, CRC32C wire codec, PreVote, ReadIndex, membership changes, and real Lin 0.22.0 benchmarks.">
+  <link rel="canonical" href="https://lin-community.github.io/raft/vs/etcd-raft-openraft-hashicorp/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/raft/vs/etcd-raft-openraft-hashicorp/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/raft/vs/etcd-raft-openraft-hashicorp/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../../llms.txt">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="raft · Lin Programming Language">
+  <meta property="og:title" content="raft vs etcd/raft vs openraft vs hashicorp/raft — Lin Lang">
+  <meta property="og:description" content="Compare pure-Lin Sans-IO raft 0.1.5 against etcd/raft, openraft, and hashicorp/raft across architecture, wire framing, safety features, and honest maturity tradeoffs.">
+  <meta property="og:url" content="https://lin-community.github.io/raft/vs/etcd-raft-openraft-hashicorp/">
+  <meta property="og:image" content="https://lin-community.github.io/raft/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="raft vs etcd/raft vs openraft vs hashicorp/raft · Lin Programming Language">
+  <meta name="twitter:description" content="Honest architecture and protocol comparison of raft 0.1.5 for Lin Lang against etcd/raft, openraft, and hashicorp/raft.">
+  <meta name="twitter:image" content="https://lin-community.github.io/raft/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "raft vs etcd/raft vs openraft vs hashicorp/raft — Lin Programming Language",
+    "description": "Honest technical comparison of raft 0.1.5 for the Lin Programming Language against etcd/raft (Go), openraft (Rust), and hashicorp/raft (Go).",
+    "url": "https://lin-community.github.io/raft/vs/etcd-raft-openraft-hashicorp/",
+    "about": {
+      "@type": "SoftwareApplication",
+      "name": "raft",
+      "softwareVersion": "0.1.5",
+      "programmingLanguage": "Lin",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "codeRepository": "https://github.com/lin-community/raft",
+      "url": "https://lin-community.github.io/raft/"
+    }
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../../assets/raft.svg">
+  <link rel="preload" href="../../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../../index.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../../">
+        <img class="brand-logo" src="../../assets/raft.svg" width="30" height="30" alt="">
+        <span class="brand-word">raft</span>
+        <span class="brand-ver">v0.1.5</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="Primary">
+        <a href="../../">Home</a>
+        <a href="../../zh/">中文</a>
+        <a href="../../guides/consensus-snapshots-recovery/">Guide</a>
+        <a href="../../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle theme">
+          <svg class="icon icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></svg>
+          <svg class="icon icon-sun" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="subpage-main">
+    <div class="container">
+      <article class="subpage-article">
+        <div class="subpage-crumb">
+          <a href="../../">raft</a>
+          <span>/</span>
+          <span>Comparisons</span>
+        </div>
+
+        <h1>raft vs etcd/raft vs openraft vs hashicorp/raft</h1>
+        <p class="subpage-lead">
+          <strong>raft 0.1.5</strong> is a zero-dependency, zero-FFI Sans-IO Raft consensus state machine written in pure <strong>Lin Programming Language</strong>. Below is an honest technical comparison against three widely deployed Raft implementations — <strong>etcd/raft</strong> (Go), <strong>openraft</strong> (Rust), and <strong>hashicorp/raft</strong> (Go) — covering architecture, wire framing, protocol features, and operational tradeoffs.
+        </p>
+
+        <h2>Architecture &amp; Protocol Matrix</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Dimension</th>
+                <th>raft 0.1.5 (Lin Lang)</th>
+                <th>etcd/raft (Go)</th>
+                <th>openraft (Rust)</th>
+                <th>hashicorp/raft (Go)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Execution Model</strong></td>
+                <td>Strict <strong>Sans-IO</strong> (<code>Tick</code> / <code>Step</code> / <code>Ready</code> / <code>Advance</code>); zero threads, sockets, or timers inside core.</td>
+                <td>Sans-IO state machine (<code>RawNode</code>) plus optional goroutine <code>Node</code> wrapper.</td>
+                <td>Async trait-driven engine (Tokio / async-runtime traits for network &amp; storage).</td>
+                <td>Batteries-included actor loop owning goroutines, transport, BoltDB/LMDB log store, and snapshot store.</td>
+              </tr>
+              <tr>
+                <td><strong>External Dependencies</strong></td>
+                <td><strong>Zero</strong> external packages, zero C/FFI.</td>
+                <td>Protobuf (<code>raftpb</code>) and Go stdlib.</td>
+                <td>Rust async runtime, <code>serde</code>, trait crates.</td>
+                <td>Go stdlib + pluggable BoltDB/MsgPack/network transports.</td>
+              </tr>
+              <tr>
+                <td><strong>Built-in Wire Codec</strong></td>
+                <td>Self-contained <code>"LRFT"</code> v1 binary codec with <code>@NoGC</code> Slicing-by-8 CRC32C (<code>1.25 GB/s</code>), zero-alloc <code>DecodeFrameHeader</code> (<code>353.2 ns</code>), and <code>RaftLimits</code> anti-DoS bounds.</td>
+                <td>Protobuf definitions (<code>raftpb.Message</code>); framing &amp; checksums left to host transport.</td>
+                <td>Application-defined RPC serialization (gRPC / Tonic / custom).</td>
+                <td>Built-in MsgPack RPC framing over TCP transport.</td>
+              </tr>
+              <tr>
+                <td><strong>PreVote &amp; Leadership Transfer</strong></td>
+                <td>Built-in <strong>PreVote</strong> (default enabled) + deterministic <code>SplitMix64</code> PRNG. Leadership transfer is not yet implemented.</td>
+                <td>PreVote, CheckQuorum, and Leadership Transfer.</td>
+                <td>PreVote-like vote rules, async lease/heartbeat checks, leadership transfer.</td>
+                <td>PreVote supported in modern configs + Leadership Transfer.</td>
+              </tr>
+              <tr>
+                <td><strong>Linearizable Reads</strong></td>
+                <td>Quorum-heartbeat <strong><code>ReadIndex</code></strong> (<code>RequestReadIndex</code> &rarr; <code>Ready.readStates</code>); no clock-drift lease assumptions.</td>
+                <td><code>ReadIndex</code> (quorum heartbeat) and optional lease-based read.</td>
+                <td><code>ensure_linearizable()</code> via quorum heartbeat or lease.</td>
+                <td><code>VerifyLeader()</code> / <code>Barrier()</code> RPC confirmation.</td>
+              </tr>
+              <tr>
+                <td><strong>Membership Changes</strong></td>
+                <td><strong>Single-server</strong> at a time (<code>ProposeAddNode</code> / <code>ProposeRemoveNode</code>) with one-in-flight guard &amp; self-removal step-down.</td>
+                <td>Joint consensus (<code>ConfChangeV2</code>) + non-voting learners.</td>
+                <td>Joint consensus + learners + automated voter promotion.</td>
+                <td>Single-server &amp; voter/non-voter (staging) suffrage changes.</td>
+              </tr>
+              <tr>
+                <td><strong>Snapshots</strong></td>
+                <td><code>Compact(index, stateData)</code> + single-frame <code>InstallSnapshot</code> RPC bounded by <code>maxSnapshotBytes</code> (default 64 MiB); <code>462.6 MB/s</code> 64 KB codec.</td>
+                <td>Snapshot metadata in <code>Ready</code>; chunk streaming handled by host transport.</td>
+                <td>Chunked streaming <code>InstallSnapshot</code> trait built into async replication.</td>
+                <td>Streaming snapshot sink/source over TCP transport.</td>
+              </tr>
+              <tr>
+                <td><strong>Deterministic Fault Testing</strong></td>
+                <td>Zero-I/O discrete-event simulator in <code>src/*_test.lin</code> with injectable PRNG seeds, asymmetric/symmetric partitions, packet drops/reordering/duplication, and adversarial codec fuzz boundaries.</td>
+                <td>Extensive deterministic datadriven state-machine tests + years of etcd/CockroachDB/TiKV production hardening.</td>
+                <td>Deterministic simulation &amp; Jepsen-style cluster suites in Rust.</td>
+                <td>Mature unit/integration suites hardened across Consul, Nomad, and Vault.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h2>Verified Lin 0.22.0 Microbenchmarks (<code>raft 0.1.5</code>)</h2>
+        <p>We do not invent cross-language benchmark ratios against Go or Rust engines. The table below lists only numbers directly measured on <code>raft 0.1.5</code> with <code>lin bench --opt speed --time 100ms --samples 3 .</code> on Apple Silicon (<code>aarch64-macos</code>, <code>Lin 0.22.0</code>):</p>
+        <ul>
+          <li><code>BenchCrc32c64KB</code> (Slicing-by-8): <strong>49.0 &mu;s</strong> (<strong>1.25 GB/s</strong>, <code>0 B / 0 allocs</code>, pure <code>@NoGC</code>)</li>
+          <li><code>BenchCodecDecodeFrameHeader</code>: <strong>353.2 ns</strong> (<strong>237.6 MB/s</strong>, <code>0 B / 0 allocs</code>)</li>
+          <li><code>BenchCodecEncodeIntoHeartbeat</code>: <strong>407.2 ns</strong> (<strong>206.1 MB/s</strong>, <code>0 B / 0 allocs</code>)</li>
+          <li><code>BenchSnapshotCodec64KB</code>: <strong>135.4 &mu;s</strong> (<strong>462.6 MB/s</strong>, <strong>4.44&times;</strong> faster than <code>0.1.1</code>)</li>
+          <li><code>BenchCodecEncodeDecodeAppend16x256B</code>: <strong>15.8 &mu;s</strong> (<strong>273.3 MB/s</strong>, <strong>3.15&times;</strong> faster than <code>0.1.1</code>)</li>
+          <li><code>BenchLeaderHeartbeatBroadcast5Nodes</code>: <strong>2.4 &mu;s</strong> (stack-allocated quorum sort for <code>&le;64</code> voters)</li>
+        </ul>
+
+        <h2>When to Choose Which Engine</h2>
+        <ul>
+          <li><strong>Choose <code>raft</code> (Lin Lang)</strong> when building pure-Lin replicated services, embedded KV stores (<code>kv</code>), metadata controllers, or pure-Lin databases (<code>lindb</code>) that need a zero-dependency, zero-FFI Sans-IO consensus core with an audited CRC32C wire codec and deterministic simulation.</li>
+          <li><strong>Choose <code>etcd/raft</code></strong> when working in Go and needing battle-tested joint consensus, learners, leadership transfer, and multi-year multi-group production mileage (etcd, TiKV via raft-rs, CockroachDB).</li>
+          <li><strong>Choose <code>openraft</code></strong> when building async Rust clusters that want chunked snapshot streaming, joint consensus, and tight Tokio trait integration out of the box.</li>
+          <li><strong>Choose <code>hashicorp/raft</code></strong> when building Go services that prefer a batteries-included transport + storage actor over wiring a manual <code>Ready</code>/<code>Advance</code> persistence loop.</li>
+        </ul>
+
+        <div class="callout">
+          <strong>Honest Maturity Note:</strong> <code>raft 0.1.5</code> is a young pure-Lin library compared to decade-old Go/Rust production systems. While its safety invariants, partition healing, and codec boundaries are verified by deterministic fault-injection suites, teams requiring joint consensus, learner replicas, or multi-gigabyte streaming snapshots should account for those current scope boundaries before deployment.
+        </div>
+
+        <p style="margin-top:26px;">
+          <a class="btn primary" href="../../guides/consensus-snapshots-recovery/">Read the Sans-IO Implementation Guide</a>
+          <a class="btn secondary" href="../../" style="margin-left:8px;">Back to raft Home</a>
+        </p>
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-bottom" style="margin-top:0;border-top:0;padding-top:0;">
+        <span>raft v0.1.5 &middot; Apache-2.0 License &middot; Lin Programming Language</span>
+        <span><a href="../../">Home</a> &middot; <a href="../../zh/">中文</a> &middot; <a href="../../guides/consensus-snapshots-recovery/">Guide</a> &middot; <a href="../../llms.txt">llms.txt</a></span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../../index.js" defer></script>
+</body>
+</html>
