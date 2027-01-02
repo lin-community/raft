@@ -1,0 +1,206 @@
+//! Sans-IO Raft client proposal, single-server membership change, ReadIndex,
+//! log compaction, and `Ready`/`Advance` persistence lifecycle methods.
+
+def RaftNode {
+	/// Proposes a normal replicated log entry (leader only). Returns the assigned log index.
+	pub fun Propose(var self, data: List[U8]) -> U64 ! RaftError {
+		if self.role != .Leader {
+			return .Err(RaftError.New(.NotLeader, "only leader can accept proposals"))
+		}
+		if data.Len() > self.limits.maxEntryBytes {
+			return .Err(RaftError.New(.LimitExceeded, "proposal exceeds maxEntryBytes"))
+		}
+		let nextIdx = self.log.LastIndex() + 1u64
+		let entry = LogEntry{
+			term: self.term
+			index: nextIdx
+			entryType: .Normal
+			data: CloneU8List(data)
+		}
+		_ = try self.log.TruncateAndAppend([entry])
+		self.UpdateSelfProgress()
+		if self.voters.Len() == 1 {
+			_ = self.TryCommit()
+		} else {
+			self.BroadcastAppend()
+		}
+		.Ok(nextIdx)
+	}
+
+	/// Proposes adding a single voter node to the cluster (leader only, one conf change in flight).
+	pub fun ProposeAddNode(var self, nodeId: U64) -> U64 ! RaftError {
+		if self.role != .Leader {
+			return .Err(RaftError.New(.NotLeader, "only leader can propose conf change"))
+		}
+		if nodeId == 0u64 {
+			return .Err(RaftError.New(.InvalidConfig, "node id must be non-zero"))
+		}
+		if self.IsVoter(nodeId) {
+			return .Err(RaftError.New(.InvalidConfig, "node is already a voter"))
+		}
+		if self.voters.Len() >= self.limits.maxClusterSize {
+			return .Err(RaftError.New(.LimitExceeded, "cluster reached maxClusterSize"))
+		}
+		if self.pendingConfIndex > self.log.committed {
+			return .Err(RaftError.New(.Unavailable, "another membership change is already in flight"))
+		}
+		let nextIdx = self.log.LastIndex() + 1u64
+		let entry = LogEntry{
+			term: self.term
+			index: nextIdx
+			entryType: .ConfChangeAdd
+			data: EncodeNodeIdPayload(nodeId)
+		}
+		_ = try self.log.TruncateAndAppend([entry])
+		self.pendingConfIndex = nextIdx
+		self.UpdateSelfProgress()
+		self.BroadcastAppend()
+		.Ok(nextIdx)
+	}
+
+	/// Proposes removing a single voter node from the cluster (leader only, one conf change in flight).
+	pub fun ProposeRemoveNode(var self, nodeId: U64) -> U64 ! RaftError {
+		if self.role != .Leader {
+			return .Err(RaftError.New(.NotLeader, "only leader can propose conf change"))
+		}
+		if !self.IsVoter(nodeId) {
+			return .Err(RaftError.New(.InvalidConfig, "node is not a voter"))
+		}
+		if self.voters.Len() <= 1 {
+			return .Err(RaftError.New(.InvalidConfig, "cannot remove the last voter"))
+		}
+		if self.pendingConfIndex > self.log.committed {
+			return .Err(RaftError.New(.Unavailable, "another membership change is already in flight"))
+		}
+		let nextIdx = self.log.LastIndex() + 1u64
+		let entry = LogEntry{
+			term: self.term
+			index: nextIdx
+			entryType: .ConfChangeRemove
+			data: EncodeNodeIdPayload(nodeId)
+		}
+		_ = try self.log.TruncateAndAppend([entry])
+		self.pendingConfIndex = nextIdx
+		self.UpdateSelfProgress()
+		self.BroadcastAppend()
+		.Ok(nextIdx)
+	}
+
+	/// Initiates a linearizable read barrier confirmed by quorum heartbeats.
+	pub fun RequestReadIndex(var self, ctx: List[U8]) -> Unit ! RaftError {
+		if ctx.Len() > self.limits.maxReadContextBytes {
+			return .Err(RaftError.New(.LimitExceeded, "read context exceeds maxReadContextBytes"))
+		}
+		if self.role != .Leader {
+			return .Err(RaftError.New(.NotLeader, "only leader can serve ReadIndex"))
+		}
+		let readIdx = self.log.committed
+		if self.voters.Len() == 1 {
+			self.pendingReadStates.Push(ReadState{ index: readIdx; requestCtx: CloneU8List(ctx) })
+			return .Ok(.())
+		}
+		let rid = self.nextReadId
+		self.nextReadId += 1u64
+		let acks: List[U64] = [self.id]
+		self.pendingReads.Push(PendingRead{
+			id: rid
+			index: readIdx
+			ctx: CloneU8List(ctx)
+			acks: acks
+		})
+		self.BroadcastHeartbeat()
+		.Ok(.())
+	}
+
+	/// Compacts applied log entries up to `index` into a snapshot preserving the current voter set.
+	pub fun Compact(var self, index: U64, stateData: List[U8]) -> Unit ! RaftError {
+		self.log.Compact(index, stateData, self.voters)
+	}
+
+	/// Applies a committed membership change entry idempotently.
+	fun ApplyConfChange(var self, e: LogEntry) {
+		if e.entryType == .ConfChangeAdd {
+			if let .Ok(nid) = DecodeNodeIdPayload(e.data.AsSlice()) {
+				if AddUniqueU64(self.voters, nid) {
+					if self.FindProgressIdx(nid) < 0 {
+						self.progress.Push(PeerProgress{
+							id: nid
+							matchIdx: 0u64
+							nextIdx: self.log.LastIndex() + 1u64
+							paused: false
+						})
+					}
+				}
+			}
+		} else if e.entryType == .ConfChangeRemove {
+			if let .Ok(nid) = DecodeNodeIdPayload(e.data.AsSlice()) {
+				if RemoveU64(var self.voters, nid) {
+					let pidx = self.FindProgressIdx(nid)
+					if pidx >= 0 {
+						var j = pidx
+						for j + 1 < self.progress.Len() {
+							self.progress[j] = self.progress[j + 1]
+							j += 1
+						}
+						_ = self.progress.Pop()
+					}
+					if nid == self.id && self.role == .Leader {
+						self.BecomeFollower(self.term, 0u64)
+					} else if self.role == .Leader {
+						_ = self.TryCommit()
+					}
+				}
+			}
+		}
+	}
+
+	/// Returns `true` if `Ready()` has pending state, entries, snapshot, messages, or read barriers.
+	pub fun HasReady(self) -> Bool {
+		let curHs = self.CurrentHardState()
+		curHs != self.lastReadyHardState || self.pendingMsgs.Len() > 0 ||
+			self.pendingReadStates.Len() > 0 || self.pendingSnapshot != .None ||
+			self.log.LastIndex() > self.log.stableIndex || self.log.committed > self.log.applied
+	}
+
+	/// Returns a `Ready` batch containing everything the host must persist, apply, and send.
+	pub fun Ready(var self) -> Ready {
+		let curHs = self.CurrentHardState()
+		let hasHs = curHs != self.lastReadyHardState
+		let unstable = self.log.UnstableEntries()
+		let committed = self.log.NextCommittedEntries()
+		let snap = self.pendingSnapshot
+		self.pendingSnapshot = .None
+		let msgs = self.pendingMsgs
+		self.pendingMsgs = []
+		let reads = self.pendingReadStates
+		self.pendingReadStates = []
+		Ready{
+			hardState: curHs
+			hasHardState: hasHs
+			entries: unstable
+			committedEntries: committed
+			snapshot: snap
+			messages: msgs
+			readStates: reads
+		}
+	}
+
+	/// Marks `rd` as persisted and applied, updating stable/applied cursors and applying conf changes.
+	pub fun Advance(var self, rd: Ready) {
+		if rd.hasHardState {
+			self.lastReadyHardState = rd.hardState
+		}
+		if rd.entries.Len() > 0 {
+			self.log.StableTo(rd.entries[rd.entries.Len() - 1].index)
+		}
+		var i: I64 = 0
+		for i < rd.committedEntries.Len() {
+			let e = rd.committedEntries[i]
+			if e.entryType == .ConfChangeAdd || e.entryType == .ConfChangeRemove {
+				self.ApplyConfChange(e)
+			}
+			self.log.AppliedTo(e.index)
+			i += 1
+		}
+	}
+}

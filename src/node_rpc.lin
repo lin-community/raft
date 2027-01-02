@@ -1,0 +1,472 @@
+//! Sans-IO Raft RPC dispatch, replication broadcast, quorum commit calculation,
+//! fast conflict backtracking (§5.3), snapshot installation, and ReadIndex handlers.
+
+def RaftNode {
+	fun BroadcastHeartbeat(var self) {
+		let hasRead = self.pendingReads.Len() > 0
+		let readCtx: List[U8] = if hasRead {
+			EncodeNodeIdPayload(self.pendingReads[0].id)
+		} else {
+			[]
+		}
+		let nProg = self.progress.Len()
+		if nProg > 1 {
+			self.pendingMsgs.Reserve(nProg - 1)
+		}
+		var i: I64 = 0
+		for i < nProg {
+			let p = self.progress[i]
+			if p.id != self.id {
+				let commitForPeer = if p.matchIdx < self.log.committed {
+					p.matchIdx
+				} else {
+					self.log.committed
+				}
+				self.Send(Message{
+					msgType: .Heartbeat
+					to: p.id
+					term: self.term
+					commit: commitForPeer
+					context: if hasRead { CloneU8List(readCtx) } else { [] }
+				})
+			}
+			i += 1
+		}
+	}
+
+	fun BroadcastAppend(var self) {
+		var i: I64 = 0
+		for i < self.progress.Len() {
+			let peerId = self.progress[i].id
+			if peerId != self.id {
+				self.SendAppendOrSnapshot(i)
+			}
+			i += 1
+		}
+	}
+
+	fun SendAppendOrSnapshot(var self, progIdx: I64) {
+		if progIdx < 0 || progIdx >= self.progress.Len() {
+			return
+		}
+		let peerId = self.progress[progIdx].id
+		let nextIdx = self.progress[progIdx].nextIdx
+		let firstIdx = self.log.FirstIndex()
+		if nextIdx < firstIdx {
+			// Follower fell behind compacted prefix -> send InstallSnapshot.
+			let snap = self.SnapshotData()
+			self.Send(Message{
+				msgType: .Snapshot
+				to: peerId
+				term: self.term
+				snapshot: .Some(snap)
+			})
+			return
+		}
+		let prevIdx = nextIdx - 1u64
+		let prevTerm = match self.log.Term(prevIdx) {
+			.Ok(opt) => opt ?? 0u64
+			.Err(_) => {
+				let snap = self.SnapshotData()
+				self.Send(Message{
+					msgType: .Snapshot
+					to: peerId
+					term: self.term
+					snapshot: .Some(snap)
+				})
+				return
+			}
+		}
+		let emptyEntries: List[LogEntry] = []
+		let entries = match self.log.SliceFrom(nextIdx, self.maxEntriesPerAppend) {
+			.Ok(es) => es
+			.Err(_) => emptyEntries
+		}
+		self.Send(Message{
+			msgType: .Append
+			to: peerId
+			term: self.term
+			logTerm: prevTerm
+			index: prevIdx
+			entries: entries
+			commit: self.log.committed
+		})
+	}
+
+	fun TryCommit(var self) -> Bool {
+		let n = self.voters.Len()
+		if n == 0 {
+			return false
+		}
+		let quorumIdx = self.Quorum() - 1
+		// Stack-allocated fast path for standard cluster sizes (<= 64 voters) — zero heap allocations.
+		if n <= 64 {
+			var vals = Array[U64, 64].Zero()
+			var i: I64 = 0
+			for i < n {
+				let vid = self.voters[i]
+				let pidx = self.FindProgressIdx(vid)
+				vals[i] = if pidx >= 0 {
+					self.progress[pidx].matchIdx
+				} else {
+					0u64
+				}
+				i += 1
+			}
+			i = 1
+			for i < n {
+				let key = vals[i]
+				var j = i - 1
+				for j >= 0 && vals[j] < key {
+					vals[j + 1] = vals[j]
+					j -= 1
+				}
+				vals[j + 1] = key
+				i += 1
+			}
+			return self.log.MaybeCommit(vals[quorumIdx], self.term)
+		}
+		let matchVals = List[U64].WithCapacity(n)
+		var i: I64 = 0
+		for i < n {
+			let vid = self.voters[i]
+			let pidx = self.FindProgressIdx(vid)
+			if pidx >= 0 {
+				matchVals.Push(self.progress[pidx].matchIdx)
+			} else {
+				matchVals.Push(0u64)
+			}
+			i += 1
+		}
+		SortU64Desc(matchVals)
+		let majorityMatch = matchVals[quorumIdx]
+		self.log.MaybeCommit(majorityMatch, self.term)
+	}
+
+	/// Processes an incoming Raft RPC message according to the protocol rules.
+	pub fun Step(var self, msg: Message) -> Unit ! RaftError {
+		if msg.to != 0u64 && msg.to != self.id {
+			return .Ok(.())
+		}
+
+		// Handle PreVote before general term step-down so partitioned nodes never disrupt healthy leaders.
+		if msg.msgType == .PreVote {
+			let canVote = msg.term > self.term && self.log.IsUpToDate(msg.index, msg.logTerm)
+			let leaderActive = self.leaderId != 0u64 && self.electionElapsed < self.electionTick
+			let grant = canVote && !leaderActive
+			self.Send(Message{
+				msgType: .PreVoteResp
+				to: msg.from
+				term: if msg.term > self.term {
+					msg.term
+				} else {
+					self.term
+				}
+				reject: !grant
+			})
+			return .Ok(.())
+		}
+
+		if msg.msgType == .PreVoteResp {
+			if self.role != .Follower || !self.preVoteEnabled {
+				return .Ok(.())
+			}
+			if !msg.reject && msg.term == self.term + 1u64 && self.IsVoter(msg.from) {
+				_ = AddUniqueU64(self.preVotesGranted, msg.from)
+				if self.preVotesGranted.Len() >= self.Quorum() {
+					self.StartElection()
+				}
+			}
+			return .Ok(.())
+		}
+
+		// General term rule: higher term forces immediate step-down to Follower.
+		if msg.term > self.term {
+			let newLeader = if msg.msgType == .Append || msg.msgType == .Heartbeat || msg.msgType == .Snapshot {
+				msg.from
+			} else {
+				0u64
+			}
+			self.BecomeFollower(msg.term, newLeader)
+		}
+
+		// Reject stale RPCs.
+		if msg.term < self.term {
+			if msg.msgType == .Append || msg.msgType == .Heartbeat || msg.msgType == .Snapshot {
+				self.Send(Message{
+					msgType: .AppendResp
+					to: msg.from
+					term: self.term
+					index: 0u64
+					reject: true
+				})
+			} else if msg.msgType == .Vote {
+				self.Send(Message{
+					msgType: .VoteResp
+					to: msg.from
+					term: self.term
+					reject: true
+				})
+			}
+			return .Ok(.())
+		}
+
+		match msg.msgType {
+			.Vote => self.HandleVote(msg)
+			.VoteResp => self.HandleVoteResp(msg)
+			.Append => try self.HandleAppend(msg)
+			.AppendResp => self.HandleAppendResp(msg)
+			.Heartbeat => self.HandleHeartbeat(msg)
+			.HeartbeatResp => self.HandleHeartbeatResp(msg)
+			.Snapshot => try self.HandleSnapshot(msg)
+			.SnapshotResp => self.HandleSnapshotResp(msg)
+			.ReadIndex => try self.HandleReadIndex(msg)
+			.ReadIndexResp => self.HandleReadIndexResp(msg)
+			_ => {}
+		}
+		.Ok(.())
+	}
+
+	fun HandleVote(var self, msg: Message) {
+		let canGrant = (self.vote == 0u64 || self.vote == msg.from) && self.log.IsUpToDate(msg.index, msg.logTerm)
+		if canGrant {
+			self.vote = msg.from
+			self.ResetRandomizedTimeout()
+		}
+		self.Send(Message{
+			msgType: .VoteResp
+			to: msg.from
+			term: self.term
+			reject: !canGrant
+		})
+	}
+
+	fun HandleVoteResp(var self, msg: Message) {
+		if self.role != .Candidate {
+			return
+		}
+		if !msg.reject && self.IsVoter(msg.from) {
+			_ = AddUniqueU64(self.votesGranted, msg.from)
+			if self.votesGranted.Len() >= self.Quorum() {
+				self.BecomeLeader()
+			}
+		}
+	}
+
+	fun HandleAppend(var self, msg: Message) -> Unit ! RaftError {
+		self.role = .Follower
+		self.leaderId = msg.from
+		self.ResetRandomizedTimeout()
+
+		let prevIdx = msg.index
+		let prevTerm = msg.logTerm
+		if prevIdx < self.log.snapshotMeta.index {
+			self.Send(Message{
+				msgType: .AppendResp
+				to: msg.from
+				term: self.term
+				index: self.log.committed
+				reject: false
+			})
+			return .Ok(.())
+		}
+
+		let res = try self.log.MaybeAppend(prevIdx, prevTerm, msg.commit, msg.entries)
+		match res {
+			.Some(lastNew) => {
+				self.Send(Message{
+					msgType: .AppendResp
+					to: msg.from
+					term: self.term
+					index: lastNew
+					reject: false
+				})
+			}
+			.None => {
+				let conflict = self.log.FindConflictByTerm(prevIdx, prevTerm)
+				self.Send(Message{
+					msgType: .AppendResp
+					to: msg.from
+					term: self.term
+					index: prevIdx
+					reject: true
+					conflictTerm: conflict.0
+					conflictIndex: conflict.1
+				})
+			}
+		}
+		.Ok(.())
+	}
+
+	fun HandleAppendResp(var self, msg: Message) {
+		if self.role != .Leader {
+			return
+		}
+		let pidx = self.FindProgressIdx(msg.from)
+		if pidx < 0 {
+			return
+		}
+		if !msg.reject {
+			if msg.index > self.progress[pidx].matchIdx {
+				self.progress[pidx].matchIdx = msg.index
+			}
+			if msg.index + 1u64 > self.progress[pidx].nextIdx {
+				self.progress[pidx].nextIdx = msg.index + 1u64
+			}
+			if self.TryCommit() {
+				self.BroadcastAppend()
+			} else if self.progress[pidx].nextIdx <= self.log.LastIndex() {
+				self.SendAppendOrSnapshot(pidx)
+			}
+		} else {
+			// Ignore stale out-of-order rejection for indices already confirmed matched.
+			if msg.index < self.progress[pidx].matchIdx {
+				return
+			}
+			// Fast conflict backtracking (Ongaro §5.3).
+			var newNext: U64 = 1u64
+			if msg.conflictTerm > 0u64 {
+				let lastOfTerm = self.log.FindLastIndexOfTerm(msg.conflictTerm, msg.index)
+				if lastOfTerm > 0u64 {
+					newNext = lastOfTerm + 1u64
+				} else if msg.conflictIndex > 0u64 {
+					newNext = msg.conflictIndex
+				} else {
+					newNext = if self.progress[pidx].nextIdx > 1u64 {
+						self.progress[pidx].nextIdx - 1u64
+					} else {
+						1u64
+					}
+				}
+			} else if msg.conflictIndex > 0u64 {
+				newNext = msg.conflictIndex
+			} else {
+				newNext = if self.progress[pidx].nextIdx > 1u64 {
+					self.progress[pidx].nextIdx - 1u64
+				} else {
+					1u64
+				}
+			}
+			if newNext <= self.progress[pidx].matchIdx {
+				newNext = self.progress[pidx].matchIdx + 1u64
+			}
+			if newNext == 0u64 {
+				newNext = 1u64
+			}
+			self.progress[pidx].nextIdx = newNext
+			self.SendAppendOrSnapshot(pidx)
+		}
+	}
+
+	fun HandleHeartbeat(var self, msg: Message) {
+		self.role = .Follower
+		self.leaderId = msg.from
+		self.ResetRandomizedTimeout()
+		if msg.commit > self.log.committed && msg.commit <= self.log.LastIndex() {
+			self.log.committed = msg.commit
+		}
+		self.Send(Message{
+			msgType: .HeartbeatResp
+			to: msg.from
+			term: self.term
+			context: CloneU8List(msg.context)
+		})
+	}
+
+	fun HandleHeartbeatResp(var self, msg: Message) {
+		if self.role != .Leader {
+			return
+		}
+		let pidx = self.FindProgressIdx(msg.from)
+		if pidx >= 0 && self.progress[pidx].matchIdx < self.log.LastIndex() {
+			self.SendAppendOrSnapshot(pidx)
+		}
+		if msg.context.Len() == 8 && self.pendingReads.Len() > 0 {
+			if let .Ok(readId) = DecodeNodeIdPayload(msg.context.AsSlice()) {
+				var i: I64 = 0
+				for i < self.pendingReads.Len() {
+					if self.pendingReads[i].id == readId && self.IsVoter(msg.from) {
+						_ = AddUniqueU64(self.pendingReads[i].acks, msg.from)
+						if self.pendingReads[i].acks.Len() >= self.Quorum() {
+							let readyRead = ReadState{
+								index: self.pendingReads[i].index
+								requestCtx: CloneU8List(self.pendingReads[i].ctx)
+							}
+							self.pendingReadStates.Push(readyRead)
+							// Remove confirmed read entry in order.
+							var j = i
+							for j + 1 < self.pendingReads.Len() {
+								self.pendingReads[j] = self.pendingReads[j + 1]
+								j += 1
+							}
+							_ = self.pendingReads.Pop()
+							return
+						}
+					}
+					i += 1
+				}
+			}
+		}
+	}
+
+	fun HandleSnapshot(var self, msg: Message) -> Unit ! RaftError {
+		self.role = .Follower
+		self.leaderId = msg.from
+		self.ResetRandomizedTimeout()
+		match msg.snapshot {
+			.None => return .Err(RaftError.New(.InvalidMessage, "Snapshot RPC missing snapshot payload"))
+			.Some(snap) => {
+				if snap.meta.index > self.log.committed {
+					try self.log.Restore(snap)
+					self.voters = CloneU64List(snap.meta.voters)
+					self.RebuildProgress()
+					self.pendingSnapshot = .Some(CloneSnapshot(snap))
+				}
+				self.Send(Message{
+					msgType: .SnapshotResp
+					to: msg.from
+					term: self.term
+					index: self.log.LastIndex()
+				})
+			}
+		}
+		.Ok(.())
+	}
+
+	fun HandleSnapshotResp(var self, msg: Message) {
+		if self.role != .Leader {
+			return
+		}
+		let pidx = self.FindProgressIdx(msg.from)
+		if pidx < 0 {
+			return
+		}
+		if msg.index > self.progress[pidx].matchIdx {
+			self.progress[pidx].matchIdx = msg.index
+		}
+		if msg.index + 1u64 > self.progress[pidx].nextIdx {
+			self.progress[pidx].nextIdx = msg.index + 1u64
+		}
+		if self.progress[pidx].nextIdx <= self.log.LastIndex() {
+			self.SendAppendOrSnapshot(pidx)
+		}
+	}
+
+	fun HandleReadIndex(var self, msg: Message) -> Unit ! RaftError {
+		if self.role == .Leader {
+			try self.RequestReadIndex(msg.context)
+		} else if self.leaderId != 0u64 {
+			self.Send(Message{
+				msgType: .ReadIndex
+				to: self.leaderId
+				term: self.term
+				context: CloneU8List(msg.context)
+			})
+		}
+		.Ok(.())
+	}
+
+	fun HandleReadIndexResp(var self, msg: Message) {
+		self.pendingReadStates.Push(ReadState{ index: msg.index; requestCtx: CloneU8List(msg.context) })
+	}
+}
