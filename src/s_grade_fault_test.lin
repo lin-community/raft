@@ -1,0 +1,395 @@
+//! Focused S-grade golden, negative, and fault-injection tests for `raft`:
+//! multi-kill re-election safety, asymmetric & symmetric partition heal + step-down,
+//! exhaustive truncated/corrupt wire-frame rejection, and multi-wave snapshot catch-up.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+/// Directed-link fault-injection cluster supporting asymmetric partitions and per-node term tracking.
+struct AsymCluster {
+	nodes: List[SimNode]
+	netQueue: List[Message]
+	blocked: List[Bool]
+	maxTermSeen: List[U64]
+}
+
+fun NewAsymCluster(n: I64, seed: U64) -> AsymCluster {
+	let base = NewSimCluster(n, true, seed)
+	let blocked = List[Bool].WithCapacity(n * n)
+	let terms = List[U64].WithCapacity(n)
+	var i: I64 = 0
+	for i < n * n {
+		blocked.Push(false)
+		if i < n {
+			terms.Push(0u64)
+		}
+		i += 1
+	}
+	AsymCluster{
+		nodes: base.nodes
+		netQueue: []
+		blocked: blocked
+		maxTermSeen: terms
+	}
+}
+
+def AsymCluster {
+	fun SetLinkBlocked(var self, fromIdx: I64, toIdx: I64, drop: Bool) {
+		self.blocked[fromIdx * self.nodes.Len() + toIdx] = drop
+	}
+
+	fun ClearAllBlocks(var self) {
+		var i: I64 = 0
+		for i < self.blocked.Len() {
+			self.blocked[i] = false
+			i += 1
+		}
+	}
+
+	fun DrainReady(var self, idx: I64) {
+		if !self.nodes[idx].alive {
+			return
+		}
+		for self.nodes[idx].node.HasReady() {
+			let rd = self.nodes[idx].node.Ready()
+			if rd.snapshot != .None {
+				self.nodes[idx].appliedLog.Clear()
+			}
+			for e in rd.committedEntries {
+				let al = self.nodes[idx].appliedLog
+				if al.Len() == 0 || e.index > al[al.Len() - 1].index {
+					al.Push(CloneEntry(e))
+				}
+			}
+			for m in rd.messages {
+				self.netQueue.Push(m)
+			}
+			for rs in rd.readStates {
+				self.nodes[idx].readStates.Push(rs)
+			}
+			self.nodes[idx].node.Advance(rd)
+		}
+	}
+
+	fun TickAll(var self, ticks: I64, t: ^testing.Test) {
+		let n = self.nodes.Len()
+		var tk: I64 = 0
+		for tk < ticks {
+			var i: I64 = 0
+			for i < n {
+				if self.nodes[i].alive {
+					self.nodes[i].node.Tick()
+					self.DrainReady(i)
+				}
+				i += 1
+			}
+			var delivered: I64 = 0
+			for self.netQueue.Len() > 0 && delivered < 256 {
+				let msg = self.netQueue[0]
+				var s: I64 = 0
+				for s + 1 < self.netQueue.Len() {
+					self.netQueue[s] = self.netQueue[s + 1]
+					s += 1
+				}
+				_ = self.netQueue.Pop()
+				delivered += 1
+				let fi = (msg.from - 1u64) as I64
+				let ti = (msg.to - 1u64) as I64
+				if fi >= 0 && fi < n && ti >= 0 && ti < n && self.nodes[ti].alive && !self.blocked[fi * n + ti] {
+					_ = self.nodes[ti].node.Step(msg)
+					self.DrainReady(ti)
+				}
+			}
+			self.AssertInvariants(t)
+			tk += 1
+		}
+	}
+
+	fun FindLeader(self) -> I64 {
+		var bestIdx: I64 = -1
+		var bestTerm: U64 = 0u64
+		var i: I64 = 0
+		for i < self.nodes.Len() {
+			if self.nodes[i].alive && self.nodes[i].node.Role() == .Leader && self.nodes[i].node.Term() >= bestTerm {
+				bestTerm = self.nodes[i].node.Term()
+				bestIdx = i
+			}
+			i += 1
+		}
+		bestIdx
+	}
+
+	fun AssertInvariants(var self, t: ^testing.Test) {
+		let n = self.nodes.Len()
+		var i: I64 = 0
+		for i < n {
+			let ct = self.nodes[i].node.Term()
+			t.Assert(ct >= self.maxTermSeen[i], "node term must never regress")
+			self.maxTermSeen[i] = ct
+			var j = i + 1
+			for j < n {
+				if self.nodes[i].alive && self.nodes[j].alive {
+					if self.nodes[i].node.Role() == .Leader && self.nodes[j].node.Role() == .Leader {
+						t.Assert(ct != self.nodes[j].node.Term(), "Election Safety: two leaders in same term")
+					}
+					for ea in self.nodes[i].appliedLog {
+						for eb in self.nodes[j].appliedLog {
+							if ea.index == eb.index {
+								t.Equal(ea.term, eb.term, "Log Matching: term mismatch")
+								t.Assert(BytesEqual(ea.data, eb.data), "Log Matching: payload mismatch")
+							}
+						}
+					}
+				}
+				j += 1
+			}
+			i += 1
+		}
+	}
+}
+
+fun RecomputeFrameCrc(raw: List[U8]) {
+	let n = raw.Len()
+	if n < 4 {
+		return
+	}
+	let crc = RaftCrc32c(raw.AsSlice()[0..n - 4])
+	raw[n - 4] = (crc & 0xFFu32) as U8
+	raw[n - 3] = ((crc >> 8u32) & 0xFFu32) as U8
+	raw[n - 2] = ((crc >> 16u32) & 0xFFu32) as U8
+	raw[n - 1] = ((crc >> 24u32) & 0xFFu32) as U8
+}
+
+@Test
+fun TestSGradeLeaderKillReElectionAndLogMatching(t: ^testing.Test) {
+	var c = NewAsymCluster(5, 91001u64)
+	c.TickAll(50, t)
+	let l1 = c.FindLeader()
+	t.Assert(l1 >= 0, "expected initial leader")
+	let t1 = c.nodes[l1].node.Term()
+	let idx1 = t.AssertOk(c.nodes[l1].node.Propose(MakeBytes("wave-1")))
+	c.DrainReady(l1)
+	c.TickAll(10, t)
+	t.Assert(c.nodes[l1].node.CommitIndex() >= idx1)
+
+	// Kill leader #1 -> remaining 4 nodes elect leader #2 in strictly higher term.
+	c.nodes[l1].alive = false
+	c.TickAll(55, t)
+	let l2 = c.FindLeader()
+	t.Assert(l2 >= 0 && l2 != l1 && c.nodes[l2].node.Term() > t1, "4 nodes must elect higher-term leader #2")
+	let t2 = c.nodes[l2].node.Term()
+	let idx2 = t.AssertOk(c.nodes[l2].node.Propose(MakeBytes("wave-2")))
+	c.DrainReady(l2)
+	c.TickAll(10, t)
+	t.Assert(c.nodes[l2].node.CommitIndex() >= idx2)
+
+	// Kill leader #2 too -> remaining 3 nodes (quorum=3) elect leader #3 and commit.
+	c.nodes[l2].alive = false
+	c.TickAll(60, t)
+	let l3 = c.FindLeader()
+	t.Assert(l3 >= 0 && l3 != l1 && l3 != l2 && c.nodes[l3].node.Term() > t2, "3 nodes must elect leader #3")
+	let idx3 = t.AssertOk(c.nodes[l3].node.Propose(MakeBytes("wave-3")))
+	c.DrainReady(l3)
+	c.TickAll(12, t)
+	t.Assert(c.nodes[l3].node.CommitIndex() >= idx3)
+
+	// Reboot both killed leaders and verify step-down + full convergence.
+	c.nodes[l1].alive = true
+	c.nodes[l2].alive = true
+	c.TickAll(30, t)
+	t.Assert(c.nodes[l1].node.Role() == .Follower && c.nodes[l2].node.Role() == .Follower)
+	var i: I64 = 0
+	for i < 5 {
+		t.Equal(c.nodes[i].node.CommitIndex(), c.nodes[l3].node.CommitIndex())
+		i += 1
+	}
+}
+
+@Test
+fun TestSGradeAsymmetricAndSymmetricPartitionHealStepDown(t: ^testing.Test) {
+	var c = NewAsymCluster(5, 92002u64)
+	c.TickAll(50, t)
+	let l1 = c.FindLeader()
+	t.Assert(l1 >= 0)
+	let baseIdx = t.AssertOk(c.nodes[l1].node.Propose(MakeBytes("pre-part")))
+	c.DrainReady(l1)
+	c.TickAll(10, t)
+	t.Assert(c.nodes[l1].node.CommitIndex() >= baseIdx)
+
+	// Phase 1: Asymmetric partition — block all outbound links FROM leader l1 to peers.
+	var p: I64 = 0
+	for p < 5 {
+		if p != l1 {
+			c.SetLinkBlocked(l1, p, true)
+		}
+		p += 1
+	}
+	let staleIdx = t.AssertOk(c.nodes[l1].node.Propose(MakeBytes("asym-stale")))
+	c.DrainReady(l1)
+	c.TickAll(60, t)
+	let l2 = c.FindLeader()
+	t.Assert(l2 >= 0 && l2 != l1 && c.nodes[l1].node.Role() == .Follower)
+	t.Assert(c.nodes[l1].node.CommitIndex() < staleIdx || c.nodes[l2].node.CommitIndex() >= staleIdx)
+	let asymOkIdx = t.AssertOk(c.nodes[l2].node.Propose(MakeBytes("asym-majority")))
+	c.DrainReady(l2)
+	c.TickAll(12, t)
+	t.Assert(c.nodes[l2].node.CommitIndex() >= asymOkIdx)
+	c.ClearAllBlocks()
+	c.TickAll(20, t)
+	t.Equal(c.nodes[l1].node.CommitIndex(), c.nodes[l2].node.CommitIndex())
+
+	// Phase 2: Symmetric 2-vs-3 partition isolating current leader + 1 follower.
+	let curL = c.FindLeader()
+	t.Assert(curL >= 0)
+	let partner = (curL + 1) % 5
+	var a: I64 = 0
+	for a < 5 {
+		var b: I64 = 0
+		for b < 5 {
+			if (a == curL || a == partner) != (b == curL || b == partner) {
+				c.SetLinkBlocked(a, b, true)
+			}
+			b += 1
+		}
+		a += 1
+	}
+	let minIdx = t.AssertOk(c.nodes[curL].node.Propose(MakeBytes("sym-minority-uncommitted")))
+	c.DrainReady(curL)
+	c.TickAll(60, t)
+	t.Assert(c.nodes[curL].node.CommitIndex() < minIdx, "minority leader must not commit")
+	let l3 = c.FindLeader()
+	t.Assert(l3 >= 0 && l3 != curL && l3 != partner, "majority of 3 must elect leader")
+	let majIdx = t.AssertOk(c.nodes[l3].node.Propose(MakeBytes("sym-majority-committed")))
+	c.DrainReady(l3)
+	c.TickAll(12, t)
+	t.Assert(c.nodes[l3].node.CommitIndex() >= majIdx)
+
+	// Heal symmetric partition: stale leader steps down and rolls back uncommitted entry.
+	c.ClearAllBlocks()
+	c.TickAll(25, t)
+	t.Equal(c.nodes[curL].node.Role(), Role.Follower)
+	t.Equal(c.nodes[curL].node.CommitIndex(), c.nodes[l3].node.CommitIndex())
+	t.Equal(c.nodes[partner].node.CommitIndex(), c.nodes[l3].node.CommitIndex())
+}
+
+@Test
+fun TestSGradeCorruptAndTruncatedWireFramesRejected(t: ^testing.Test) {
+	let limits = RaftLimits.Default()
+	let wire = t.AssertOk(EncodeMessage(
+		Message{
+			msgType: .Append
+			from: 1u64
+			to: 2u64
+			term: 7u64
+			logTerm: 6u64
+			index: 20u64
+			commit: 19u64
+			entries: [
+				LogEntry{
+					term: 7u64
+					index: 21u64
+					entryType: .Normal
+					data: MakeBytes("golden-payload")
+				},
+			]
+			context: MakeBytes("ctx-1")
+		},
+		limits,
+	))
+	t.Assert(wire[0] == b'L' && wire[1] == b'R' && wire[2] == b'F' && wire[3] == b'T' && wire[4] == 1u8)
+
+	// 1. Every truncated prefix [0..wire.Len()-1] must fail closed without panic.
+	var cut: I64 = 0
+	for cut < wire.Len() {
+		let trunc = wire.AsSlice()[0..cut]
+		_ = t.AssertErr(DecodeMessage(trunc, limits))
+		_ = t.AssertErr(DecodeFrameHeader(trunc, limits))
+		cut += 1
+	}
+	// 2. Trailing byte & mutated version/msgType/flags/reserved/entryType (even with valid CRC).
+	let withTrail = CloneU8List(wire)
+	withTrail.Push(0u8)
+	t.Equal(t.AssertErr(DecodeMessage(withTrail.AsSlice(), limits)).kind, RaftErrorKind.InvalidCodec)
+	for mut in [.(4, 2u8), .(5, 99u8), .(6, 0x80u8), .(7, 1u8), .(105, 77u8)] {
+		let bad = CloneU8List(wire)
+		bad[mut.0] = mut.1
+		RecomputeFrameCrc(bad)
+		t.Equal(t.AssertErr(DecodeMessage(bad.AsSlice(), limits)).kind, RaftErrorKind.InvalidCodec)
+	}
+	// 3. Snapshot frame truncation at every byte offset [0..snapWire.Len()-1].
+	let snapWire = t.AssertOk(EncodeMessage(
+		Message{
+			msgType: .Snapshot
+			from: 1u64
+			to: 3u64
+			term: 11u64
+			snapshot: .Some(Snapshot{
+				meta: SnapshotMeta{ index: 500u64; term: 10u64; voters: [1u64, 2u64, 3u64] }
+				data: MakeBytes("snap-golden-data-1234567890")
+			})
+		},
+		limits,
+	))
+	var sc: I64 = 0
+	for sc < snapWire.Len() {
+		_ = t.AssertErr(DecodeMessage(snapWire.AsSlice()[0..sc], limits))
+		sc += 1
+	}
+}
+
+@Test
+fun TestSGradeLaggingFollowersMultiWaveSnapshotCatchup(t: ^testing.Test) {
+	var c = NewSimCluster(5, true, 93003u64)
+	c.TickAll(50)
+	let li = c.FindLeader()
+	t.Assert(li >= 0)
+	let lagA = (li + 1) % 5
+	let lagB = (li + 2) % 5
+	c.groupOf[lagA] = 1
+	c.groupOf[lagB] = 2
+
+	var k: I64 = 0
+	for k < 12 {
+		_ = t.AssertOk(c.nodes[li].node.Propose(MakeBytes("w1-" + k.ToString())))
+		c.TickAll(3)
+		k += 1
+	}
+	let snap1Idx = c.nodes[li].node.AppliedIndex()
+	t.Assert(snap1Idx >= 10u64)
+	t.AssertOk(c.nodes[li].node.Compact(snap1Idx, MakeBytes("snap-wave-1")))
+	k = 0
+	for k < 10 {
+		_ = t.AssertOk(c.nodes[li].node.Propose(MakeBytes("w2-" + k.ToString())))
+		c.TickAll(3)
+		k += 1
+	}
+	c.groupOf[lagA] = 0
+	c.TickAll(25)
+	c.AssertSafetyInvariants(t)
+	t.Equal(c.nodes[lagA].node.CommitIndex(), c.nodes[li].node.CommitIndex())
+	t.Equal(c.nodes[lagA].node.log.snapshotMeta.index, snap1Idx)
+
+	let snap2Idx = c.nodes[li].node.AppliedIndex()
+	t.Assert(snap2Idx > snap1Idx)
+	t.AssertOk(c.nodes[li].node.Compact(snap2Idx, MakeBytes("snap-wave-2")))
+	k = 0
+	for k < 6 {
+		_ = t.AssertOk(c.nodes[li].node.Propose(MakeBytes("w3-" + k.ToString())))
+		c.TickAll(3)
+		k += 1
+	}
+	let finalIdx = c.nodes[li].node.CommitIndex()
+	c.groupOf[lagB] = 0
+	c.TickAll(30)
+	c.AssertSafetyInvariants(t)
+	t.Equal(c.nodes[lagB].node.CommitIndex(), finalIdx)
+	t.Equal(c.nodes[lagB].node.log.snapshotMeta.index, snap2Idx)
+	t.Assert(BytesEqual(c.nodes[lagB].node.log.snapshotData, MakeBytes("snap-wave-2")))
+
+	t.AssertOk(c.nodes[li].node.RequestReadIndex(MakeBytes("post-catchup-read")))
+	c.DrainReady(li)
+	c.StepNetwork(128)
+	t.Assert(c.nodes[li].readStates.Len() >= 1)
+	t.Assert(c.nodes[li].readStates[c.nodes[li].readStates.Len() - 1].index >= finalIdx)
+}
